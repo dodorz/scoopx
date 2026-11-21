@@ -339,6 +339,17 @@ function Get-PackageItems {
     return $items
 }
 
+function Select-SoleEntry {
+    # A package with exactly one bin is unambiguous: run it without asking.
+    # With no bins at all, a single shortcut is equally unambiguous.
+    param($Items)
+    if (-not $Items) { return $null }
+    $bins = @($Items | Where-Object { $_.Type -eq 'bin' })
+    if ($bins.Count -eq 1) { return $bins[0] }
+    if ($bins.Count -eq 0 -and @($Items).Count -eq 1) { return @($Items)[0] }
+    return $null
+}
+
 function Invoke-PackageItem {
     # Run one bin/shortcut entry with scoopx's cached environment.
     param(
@@ -1128,6 +1139,21 @@ function Invoke-Default {
         exit $LASTEXITCODE
     }
 
+    # No binary matched the given name. When the package exposes exactly one
+    # runnable entry (e.g. 'aria2' ships only aria2c.exe) just run it instead
+    # of prompting; only ambiguous packages fall back to interactive selection.
+    $pkgName = (Get-PackageSpec -Spec $pkg).Name
+    $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
+    $manifest = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
+    $items = @(Get-PackageItems -Manifest $manifest -AppDir $appDir)
+    $sole = Select-SoleEntry -Items $items
+    if ($sole) {
+        if ($VERBOSE) { Write-Host "[verbose] Only one runnable entry ('$($sole.Label)'), running it directly" -ForegroundColor Yellow }
+        if (-not $SILENT) { Write-Host "`r[scoopx] Running $($sole.Label)...                                                   " }
+        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
+        exit $rc
+    }
+
     # Binary not found: show list for selection
     Invoke-InstallList
 }
@@ -1147,6 +1173,14 @@ function Invoke-InstallList {
     $items = @(Get-PackageItems -Manifest $m -AppDir $appDir)
 
     if ($items.Count -eq 0) { Write-Host "No bins or shortcuts found for '$pkg'."; exit 1 }
+
+    # Unambiguous package: run its only bin (or only shortcut) instead of asking.
+    $sole = Select-SoleEntry -Items $items
+    if ($sole) {
+        if (-not $SILENT) { Write-Host "`r[scoopx] Running $($sole.Label)...                                                   " }
+        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
+        exit $rc
+    }
 
     Write-Host ""
     Write-Host "Contents of ${pkg}:"
@@ -1217,8 +1251,18 @@ function Invoke-InstallRun {
             if (Test-Path (Join-Path $current "$binName.exe")) { $binPath = Join-Path $current "$binName.exe" }
         }
     }
-    # Still not found: fall back to interactive selection (same as non-`--from` path)
+    # Still not found: a package with exactly one runnable entry runs it
+    # directly, otherwise fall back to interactive selection.
     if (-not $binPath) {
+        $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
+        $manifest = if ($m) { $m } else { Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir }
+        $items = @(Get-PackageItems -Manifest $manifest -AppDir $appDir)
+        $sole = Select-SoleEntry -Items $items
+        if ($sole) {
+            if (-not $SILENT) { Write-Host "`r[scoopx] Running $($sole.Label)...                                                   " }
+            $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
+            exit $rc
+        }
         Invoke-InstallList -PkgName $pkgName
         return
     }

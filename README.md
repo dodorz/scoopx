@@ -16,6 +16,7 @@ scoopx mdcat@2.7.0 README.md
 - **Nothing pollutes your system** — each run gets its own Scoop root under `%LOCALAPPDATA%\scoopx`, and Start Menu shortcuts / environment variables from the throwaway install never reach your real system.
 - **Fast repeat runs** — installs are cached by `package/version/arch` hash and reused.
 - **Reuses what you already have** — manifests come from your existing buckets, and packages already installed in your real Scoop are copied instead of re-downloaded.
+- **Single-bin packages just run** — `scoopx aria2` runs `aria2c` without asking; only ambiguous packages show a picker.
 - **Inspection helpers** — `shortcut`, `listbin` and `hasbin` let you discover binaries and use them from scripts.
 - **Cache maintenance** — `cached`, `cache info`, `cache purge`, `cache verify [--fix]`.
 - **Single file** — one `.bat` with embedded PowerShell, no dependencies, no install step.
@@ -144,7 +145,7 @@ scoopx cache purge
 2. A private Scoop root is created at `%LOCALAPPDATA%\scoopx\cache\<hash>`. Its `apps` folder is always a real directory; `buckets` gets one junction per real bucket, and `persist` / the download `cache` are junctioned to your real Scoop unless `--isolated` is given.
 3. `scoop install` runs inside that private root, so it sees the shared buckets without changing your main installation. A package that is already installed in your real Scoop is copied in instead of downloaded again.
 4. Scoop's install-time side effects stay out of your real installation: its `Start Menu\Programs\Scoop Apps` folder is redirected into the cache while the install runs, shortcuts an installer drops on the Desktop are moved into `<hash>\shortcuts`, and `HKCU\Environment` / `PATH` changes are undone.
-5. The requested binary (or shortcut) is executed with your arguments, and its exit code is propagated.
+5. The requested binary (or shortcut) is executed with your arguments — a package with a single bin runs it directly, ambiguous ones show a picker — and its exit code is propagated.
 6. The runtime state is cleaned up; the install itself stays cached for the next run.
 
 ## Cache
@@ -154,6 +155,8 @@ scoopx cache purge
 - `--isolated` and `--no-cache` bypass the cache for one run.
 - `cached` (alias `cache list`) prints package, version, arch, size, status and install date; `--json` returns the same data as JSON. Directories without an index entry are reported as `unindexed`.
 - `cache verify` checks directories, junctions (`apps`, `persist`, `cache`, `current`), manifests and `env_add.json`; `--fix` removes broken entries.
+
+See [docs/scoopx.md](docs/scoopx.md) for the full design write-up.
 
 ## Exit codes
 

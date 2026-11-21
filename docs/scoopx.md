@@ -1,0 +1,244 @@
+# scoopx — design and usage
+
+`scoopx` is **`npx` for [Scoop](https://scoop.sh)**: it runs a binary from a Scoop
+package without permanently installing that package. It is a single
+`~63 KB` batch file with an embedded PowerShell script, so there is nothing to
+build, install or update.
+
+```
+scoopx jq --version
+scoopx --from 7zip 7zfm
+scoopx aria2            # package with a single bin: runs it directly
+scoopx cached           # what is currently cached?
+```
+
+---
+
+## 1. Purpose
+
+Scoop is a great way to keep tools installed, but installing something *just to
+run it once* has costs: it lands in `apps\`, adds shims to your `PATH`, may
+write Start Menu shortcuts and environment variables, and it has to be
+uninstalled (or forgotten about) later.
+
+`scoopx` solves this:
+
+| Goal | How scoopx achieves it |
+|---|---|
+| Run any Scoop package once | Installs into a private Scoop root and runs the binary |
+| Do not touch the real installation | The private root is a cache directory; only download/bucket *junctions* are shared |
+| Do not leak side effects | Start Menu/Desktop shortcuts and persistent env vars created during the throwaway install are rolled back |
+| Be fast on the second run | Installs are cached by `package/version/arch` hash |
+| Reuse what already exists | Manifests come from your buckets; already installed packages are copied instead of re-downloaded |
+
+Typical use cases are one-off CLI tools (`jq`, `mdcat`, `aria2`, `fd`), pinned
+versions (`gh@2.7.0`), GUI entry points (`scoopx shortcut 7zip`), and CI/script
+helpers (`scoopx hasbin --from 7zip 7zfm`).
+
+---
+
+## 2. How it works
+
+### 2.1 Entry point
+
+`scoopx.bat` is a two-part file:
+
+1. A few `cmd.exe` lines that locate `pwsh` (PowerShell 7+) or fall back to
+   Windows PowerShell 5.1, read the file, cut everything after the marker
+   `#__EMBEDDED_PS_START__` and execute it as a script block, forwarding `%*`.
+2. The PowerShell implementation, starting at that marker.
+
+Because the PowerShell code is created with `[ScriptBlock]::Create`, the
+`$PSScriptRoot` / `$MyInvocation.MyCommand.Path` values are injected manually so
+the script can still resolve its own location.
+
+> The file must keep **CRLF** line endings; `.gitattributes` opts `*.bat` out of
+> EOL normalization so `cmd.exe` keeps working.
+
+### 2.2 One run, step by step
+
+1. **Parse arguments.** Subcommands (`shortcut`, `listbin`, `hasbin`, `cache`,
+   `cached`, `help`), options (`--from`, `--isolated`, `--no-cache`, `--keep`,
+   `--silent`, `--verbose`, `--arch`, …), then the binary and its arguments.
+2. **Normalize the package spec.** `7zip`, `gh@2.7.0`, `main/aria2`,
+   `https://…/app.json`, `C:\…\app.json` are all reduced to
+   `{ name, version, url, path }`.
+3. **Compute the cache key.** `SHA256("package/version/arch")`, first 16 hex
+   chars. Version/arch are resolved from the manifest when possible, so
+   `scoopx gh` and `scoopx gh@latest` map to the same entry.
+4. **Prepare the private Scoop root** at `%LOCALAPPDATA%\scoopx\cache\<hash>`:
+   - `buckets\` gets a junction per real bucket, so `scoop install` can resolve
+     manifests without owning your buckets;
+   - `apps\` is *always* a plain directory (never a junction) so an install
+     cannot write into your real `apps`;
+   - `persist\` and the download `cache\` are junctioned to the real Scoop
+     unless `--isolated` is used.
+5. **Cache hit?** If the cache directory exists and the package is really
+   installed there (a `current` junction or a version directory), skip the
+   install. A broken/partial entry is detected and reinstalled.
+6. **Install (cache miss).** `scoop install` runs in a child PowerShell with
+   `SCOOP` pointed at the private root. Afterwards scoopx:
+   - restores the `PATH` and `HKCU\Environment` values scoop may have changed;
+   - removes/restores Start Menu and Desktop shortcuts created by the install;
+   - renames the cache directory if the final hash differs;
+   - records the entry in `index.json`.
+7. **Run the binary.** `Run-WithEnv` replays the recorded `env_add.json`
+   variables, then invokes the resolved executable and forwards its exit code.
+
+### 2.3 Resolving which binary to run
+
+- `scoopx <bin>` first checks `PATH`. If found, the system binary runs and scoopx
+  exits immediately (this is what makes `scoopx git status` cheap).
+- Otherwise `<bin>` is treated as a package name. After installation scoopx
+  matches the name against the manifest `bin` entries (label, file name, with or
+  without `.exe`), then against the generated shims, then searches `current\`.
+- If nothing matches, scoopx asks the manifest for its runnable entries:
+  - **exactly one bin** (e.g. `aria2` → `aria2c.exe`) is run directly — no
+    prompt;
+  - a package with no bins but a single shortcut is treated the same way;
+  - ambiguous packages (`7zip`, `sysinternals`, …) show an interactive list.
+
+### 2.4 Isolation of side effects
+
+Scoop does more than unpack files. During an install it also calls
+`create_startmenu_shortcuts`, `env_set`, `env_add_path` and `install_psmodule`,
+none of which are redirected by `$env:SCOOP` — a temporary install would otherwise
+leave **permanent Start Menu shortcuts** and user environment variables behind.
+scoopx attacks this in two layers.
+
+**Layer 1 — redirect Scoop's own shortcut folder.** Scoop writes its shortcuts
+into `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Scoop Apps`, a folder Scoop
+owns exclusively. For the duration of the install scoopx moves that folder aside
+and replaces it with a junction to `<cache>\shortcuts`, so Scoop's
+`WScript.Shell` calls land inside the cache. Afterwards the real folder is put
+back and the junction (and anything written through it) removed. This produces
+no flicker in the real Start Menu, because the real folder never contains the
+temporary shortcuts.
+
+**Layer 2 — snapshot and roll back everything else.** Installers and manifest
+hooks can still write anywhere, so scoopx records the shell state before the
+install and compares afterwards:
+
+| Side effect | Countermeasure |
+|---|---|
+| `.lnk` elsewhere (user/system Desktop, other Start Menu folders) | Every `.lnk` under per-user and machine-wide Start Menu and Desktop is hashed before the install; new ones are moved into `<cache>\shortcuts`, and shortcuts that existed before but were rewritten are restored from a backup. |
+| `env_set` / `env_add_path` / `PSModulePath` | `HKCU\Environment` is snapshotted (raw values + registry kinds) and restored: values the install added are deleted, changed ones are put back. |
+| User/Machine `PATH` | Compared before/after and restored if scoop modified it. |
+| Persistent scoop state | `SCOOP`, `SCOOP_CACHE`, `SCOOP_CACHE_DIR` are process-scoped and restored in a `finally` block. |
+
+Both layers run inside `finally` blocks, so a failed or cancelled install cannot
+leave shortcuts or env changes behind either.
+
+### 2.5 Cache layout
+
+```
+%LOCALAPPDATA%\scoopx\
+├─ index.json                     # { version, entries: { <hash>: { package, version, arch, installed } } }
+└─ cache\
+   └─ <hash>\                     # one private Scoop root per package/version/arch
+      ├─ apps\<package>\<version>\ # the unpacked app
+      │  └─ current\              # junction to the version directory
+      ├─ buckets\                 # junctions to the real buckets
+      ├─ shims\                   # scoop-generated shims
+      ├─ cache\                   # junction to the real download cache (unless --isolated)
+      ├─ persist\                 # junction to the real persist (unless --isolated)
+      ├─ env_add.json             # recorded env_add for replay at run time
+      └─ shortcuts\               # shortcuts Scoop/installers wanted to add
+```
+
+`index.json` is a convenience catalogue; `cached`/`cache verify` also report
+directories that exist without an index entry, so a lost index is not fatal.
+
+---
+
+## 3. Usage
+
+### 3.1 Commands
+
+| Command | Description |
+|---|---|
+| `scoopx <bin> [args...]` | Run a `PATH` binary, or install the package of that name and run its bin. |
+| `scoopx --from <pkg> <bin> [args...]` | Install `<pkg>` temporarily and run `<bin>`. |
+| `scoopx shortcut <pkg>` | List the manifest's shortcuts and run the chosen one. |
+| `scoopx listbin <pkg>` | Print `bin` entries from the manifest (no install). |
+| `scoopx hasbin [--from <pkg>] [bin]` | Test whether a binary/package exists; exit code only. |
+| `scoopx cached [filter] [--json]` | List cached applications (alias: `cache list`). |
+| `scoopx cache info` | Cache usage summary. |
+| `scoopx cache purge [pkg]` | Remove all cached packages, or one package. |
+| `scoopx cache verify [--fix]` | Validate cache directories, junctions, manifests, `env_add.json`. |
+| `scoopx help [command]` | Built-in help. |
+
+### 3.2 Options
+
+| Option | Meaning |
+|---|---|
+| `--from <pkg>` | Package spec instead of the first positional argument. |
+| `-i`, `--independent` | Do not install dependencies. |
+| `-k`, `--no-cache` | Ignore the scoopx cache and the download cache. |
+| `-s`, `--skip-hash-check` | Skip hash validation (use with care). |
+| `-u`, `--no-update-scoop` | Do not self-update Scoop during install (default on). |
+| `-a`, `--arch <arch>` | Force `64bit`, `32bit` or `arm64`. |
+| `--isolated` | Do not reuse the real `apps`, `persist` or download cache. |
+| `--keep` | Keep the cache directory after the run (debugging). |
+| `-q`, `--silent` | Suppress progress output. |
+| `--verbose` | Print cache decisions and install steps. |
+| `--json` | Machine-readable output for `cached` / `cache list`. |
+| `--fix` | With `cache verify`: delete broken entries. |
+| `-h`, `--help` | Help. |
+
+### 3.3 Package specs
+
+| Form | Meaning |
+|---|---|
+| `aria2` | Latest version from your buckets; a cached entry is reused. |
+| `gh@2.7.0` | Pinned version. |
+| `main/aria2` | Explicit bucket. |
+| `https://…/app.json` | Manifest URL. |
+| `C:\path\to\app.json` | Local manifest. |
+| `aria2@latest` | Latest, resolved to the manifest version. |
+
+### 3.4 Examples
+
+```powershell
+# One-off CLI tools
+scoopx jq '.items | length' data.json
+scoopx --from aria2 aria2c --version
+scoopx aria2 --version                  # same thing: single-bin package
+
+# Pin a version
+scoopx --from gh@2.7.0 gh auth status
+
+# GUI entry points
+scoopx shortcut 7zip
+scoopx listbin 7zip
+
+# Scripting
+if (scoopx hasbin --from 7zip 7zfm -q) { '7zfm available' }
+scoopx cached --json | ConvertFrom-Json | Select-Object package, version, size
+
+# Cache maintenance
+scoopx cached
+scoopx cache verify --fix
+scoopx cache purge 7zip
+```
+
+### 3.5 Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success; for `hasbin`: found. |
+| `1` | Failure; for `hasbin`: not found/missing package. |
+| other | The exit code of the binary that was run. |
+
+---
+
+## 4. Limitations
+
+- Windows only; requires an existing Scoop installation.
+- Packages whose *installer* writes outside `%SCOOP%` in ways other than
+  shortcuts/env (registry keys, services, `%APPDATA%` files) are only partially
+  isolated. Shortcuts, shell folders and persistent environment variables are
+  covered; arbitrary registry writes are not.
+- Global (`-g`) installs are not supported.
+- `scoop install` runs in a child process, so a package that needs an
+  interactive console prompt during install will stall.
