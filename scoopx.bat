@@ -19,16 +19,30 @@ exit /b %errorlevel%
     scoopx hasbin --from 7zip 7zfm
     scoopx cache info
     scoopx cache purge
+    scoopx cached
 #>
 
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.3.0'
+$VERSION = '1.4.0'
 
 # ============================================================================
 # Helper functions (defined first)
 # ============================================================================
+
+function Get-CacheDirHash {
+    # Cache key = first 16 hex chars of SHA256("package/version/arch").
+    param(
+        [string]$Package,
+        [string]$PackageVersion,
+        [string]$Arch
+    )
+    $input = "$Package/$PackageVersion/$Arch"
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($input)
+    $hex = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-',''
+    return $hex.Substring(0, 16)
+}
 
 function Show-Help {
     param([string]$Command)
@@ -55,13 +69,23 @@ function Show-Help {
                 Write-Host ""
                 Write-Host "Subcommands:"
                 Write-Host "  info        Show cache usage (default)"
-                Write-Host "  list        Alias for info"
+                Write-Host "  list        List cached packages (optionally filter by package)"
                 Write-Host "  purge       Remove all cached packages"
                 Write-Host "  purge <pkg> Remove a specific package from cache"
                 Write-Host "  verify      Check cache integrity"
                 Write-Host ""
                 Write-Host "Options:"
                 Write-Host "  --fix       Remove broken entries during verify"
+                Write-Host "  --json      Machine-readable output (list)"
+            }
+            'cached' {
+                Write-Host "Usage: scoopx cached [package] [--json]"
+                Write-Host ""
+                Write-Host "Lists the applications currently cached by scoopx (same as"
+                Write-Host "cache list). <package> filters by name, version or cache key."
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --json      Print the list as JSON"
             }
             'hasbin' {
                 Write-Host "Usage: scoopx hasbin [--from <package>] [binary]"
@@ -88,7 +112,8 @@ function Show-Help {
     Write-Host "       scoopx shortcut <package>"
     Write-Host "       scoopx listbin <package>"
     Write-Host "       scoopx hasbin [--from <package>] [binary]"
-    Write-Host "       scoopx cache [info|purge]"
+    Write-Host "       scoopx cached [package]"
+    Write-Host "       scoopx cache [info|list|purge|verify]"
     Write-Host ""
     Write-Host "Commands:"
     Write-Host "  <bin> [args...]               Run bin (system or package)"
@@ -96,8 +121,9 @@ function Show-Help {
     Write-Host "  shortcut <pkg>                  List shortcuts for selection"
     Write-Host "  listbin <pkg>                  List bin entries from manifest"
     Write-Host "  hasbin [--from <pkg>] <bin>    Check if binary exists (exit code only)"
+    Write-Host "  cached [pkg]                  List cached packages"
     Write-Host "  cache info                    Show cache usage"
-    Write-Host "  cache list                    Show cache usage"
+    Write-Host "  cache list [pkg]              List cached packages (--json supported)"
     Write-Host "  cache purge                   Remove all cached packages"
     Write-Host "  cache purge <pkg>             Remove specific package from cache"
     Write-Host "  cache verify                  Check cache integrity"
@@ -302,10 +328,7 @@ function Install-Package {
     $arch = if ($SCOOP_ARCH) { $SCOOP_ARCH } else { 'unknown' }
 
     # Calculate hash
-    $hashInput = "$($parsed.Name)/$($parsed.Version)/$arch"
-    $hashBytes = [System.Text.Encoding]::UTF8.GetBytes($hashInput)
-    $hash = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($hashBytes)) -replace '-',''
-    $hash = $hash.Substring(0, 16)
+    $hash = Get-CacheDirHash -Package $parsed.Name -PackageVersion $parsed.Version -Arch $arch
 
     $cacheDir = Join-Path $SCOOPX_DATA "cache\$hash"
     $cacheIdxPath = Join-Path $SCOOPX_DATA 'index.json'
@@ -333,10 +356,7 @@ function Install-Package {
     }
 
     # Recalculate hash with resolved arch and version
-    $hashInput = "$($parsed.Name)/$hashVersion/$arch"
-    $hashBytes = [System.Text.Encoding]::UTF8.GetBytes($hashInput)
-    $hash = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($hashBytes)) -replace '-',''
-    $hash = $hash.Substring(0, 16)
+    $hash = Get-CacheDirHash -Package $parsed.Name -PackageVersion $hashVersion -Arch $arch
     $cacheDir = Join-Path $SCOOPX_DATA "cache\$hash"
 
     # Check cache hit (skip when --isolated to force fresh install).
@@ -529,10 +549,7 @@ function Install-Package {
                 if ($PkgSpec -match '@latest$') { $hashVersion = $m.version }
             }
 
-            $hashInput = "$($parsed.Name)/$hashVersion/$arch"
-            $hashBytes = [System.Text.Encoding]::UTF8.GetBytes($hashInput)
-            $hash = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($hashBytes)) -replace '-',''
-            $hash = $hash.Substring(0, 16)
+            $hash = Get-CacheDirHash -Package $parsed.Name -PackageVersion $hashVersion -Arch $arch
             $correctCacheDir = Join-Path $SCOOPX_DATA "cache\$hash"
 
             if ($correctCacheDir -ne $cacheDir) {
@@ -1096,6 +1113,129 @@ function Invoke-HasBin {
     exit 1
 }
 
+function Get-CacheEntries {
+    # Normalised view of the cache: index.json entries plus cache directories
+    # that exist on disk without an index entry (e.g. after a lost index).
+    $entries = @()
+    $idxPath = Join-Path $SCOOPX_DATA 'index.json'
+
+    if (Test-Path $idxPath) {
+        try {
+            $idx = Get-Content $idxPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($idx.entries) {
+                foreach ($key in $idx.entries.PSObject.Properties.Name) {
+                    $e = $idx.entries.$key
+                    $entries += [PSCustomObject]@{
+                        Key       = $key
+                        Package   = $(if ($e.package) { [string]$e.package } else { $null })
+                        Version   = $(if ($e.version) { [string]$e.version } else { $null })
+                        Arch      = $(if ($e.arch) { [string]$e.arch } else { $null })
+                        Installed = $(if ($e.installed) { [string]$e.installed } else { $null })
+                        Path      = (Join-Path $SCOOPX_DATA "cache\$key")
+                    }
+                }
+            }
+        } catch {
+            Write-Host "Warning: could not read cache index: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
+    }
+
+    $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
+    if (Test-Path $cacheRoot) {
+        $known = @($entries | ForEach-Object { $_.Key })
+        foreach ($dir in Get-ChildItem $cacheRoot -Directory -ErrorAction SilentlyContinue) {
+            if ($known -notcontains $dir.Name) {
+                $entries += [PSCustomObject]@{
+                    Key       = $dir.Name
+                    Package   = $null
+                    Version   = $null
+                    Arch      = $null
+                    Installed = $null
+                    Path      = $dir.FullName
+                }
+            }
+        }
+    }
+
+    return @($entries)
+}
+
+function Get-CacheDirSize {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return 0 }
+    $sum = (Get-ChildItem $Path -Recurse -File -ErrorAction SilentlyContinue |
+        Measure-Object -Property Length -Sum).Sum
+    if (-not $sum) { return 0 }
+    return $sum
+}
+
+function Invoke-Cached {
+    param([string]$Filter, [bool]$AsJson)
+
+    $entries = Get-CacheEntries
+    $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
+
+    $rows = @()
+    foreach ($en in $entries) {
+        $exists = Test-Path $en.Path
+        $installed = $false
+        if ($exists -and $en.Package) {
+            $installed = Test-PackageInstalled -PkgDir (Join-Path (Join-Path $en.Path 'apps') $en.Package)
+        }
+        $status = if (-not $exists) { 'missing' }
+                  elseif (-not $en.Package) { 'unindexed' }
+                  elseif ($installed) { 'cached' }
+                  else { 'incomplete' }
+        $installedStr = '?'
+        if ($en.Installed) {
+            try { $installedStr = ([datetime]$en.Installed).ToString('yyyy-MM-dd') }
+            catch { $installedStr = $en.Installed }
+        }
+        $rows += [PSCustomObject]@{
+            package   = $(if ($en.Package) { $en.Package } else { '?' })
+            version   = $(if ($en.Version) { $en.Version } else { '?' })
+            arch      = $(if ($en.Arch) { $en.Arch } else { '?' })
+            size      = (Get-CacheDirSize -Path $en.Path)
+            status    = $status
+            installed = $installedStr
+            key       = $en.Key
+        }
+    }
+
+    if ($Filter) {
+        $rows = @($rows | Where-Object {
+            $_.package -like "*$Filter*" -or $_.version -like "*$Filter*" -or $_.key -like "*$Filter*"
+        })
+    }
+
+    if ($AsJson) {
+        $payload = @($rows | Sort-Object package, version, arch |
+            Select-Object package, version, arch, size, status, installed, key)
+        # Windows PowerShell 5.1 turns single-element arrays into bare objects,
+        # so build the JSON array explicitly.
+        if ($payload.Count -eq 0) { Write-Output '[]' }
+        elseif ($payload.Count -eq 1) { Write-Output ('[' + ($payload[0] | ConvertTo-Json -Depth 4) + ']') }
+        else { $payload | ConvertTo-Json -Depth 4 }
+        return
+    }
+
+    Write-Host "Scoopx cache: $cacheRoot`n"
+    if ($rows.Count -eq 0) {
+        if ($Filter) { Write-Host "  (no cached packages matching '$Filter')"; exit 1 }
+        Write-Host "  (no cached packages)"
+        return
+    }
+
+    Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5}" -f 'PACKAGE', 'VERSION', 'ARCH', 'SIZE', 'STATUS', 'CACHED')
+    foreach ($r in @($rows | Sort-Object package, version, arch)) {
+        Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5}" -f $r.package, $r.version, $r.arch, "$([math]::Round($r.size/1MB,1)) MB", $r.status, $r.installed)
+    }
+
+    $cachedCount = @($rows | Where-Object { $_.status -eq 'cached' }).Count
+    $totalSize = ($rows | Measure-Object -Property size -Sum).Sum
+    Write-Host "`nTotal: $cachedCount cached, $($rows.Count) entries, $([math]::Round($totalSize/1MB,1)) MB"
+}
+
 function Verify-Cache {
     param([bool]$Fix)
 
@@ -1203,7 +1343,9 @@ function Invoke-Cache {
 
     $idxPath = Join-Path $SCOOPX_DATA 'index.json'
 
-    if (-not $Subcommand -or $Subcommand -eq 'info' -or $Subcommand -eq 'list') {
+    if ($Subcommand -eq 'list') { Invoke-Cached -Filter $Target -AsJson $JSON_OUT; return }
+
+    if (-not $Subcommand -or $Subcommand -eq 'info') {
         Write-Host "Scoopx Cache:`n  Data dir: $SCOOPX_DATA`n"
         if (-not (Test-Path $idxPath)) { Write-Host "  (no cache)"; return }
 
@@ -1273,6 +1415,7 @@ function Invoke-Cache {
     else {
         Write-Host "Unknown subcommand: $Subcommand"
         Write-Host "Usage: scoopx cache [info|list|purge|verify] [package]"
+        Write-Host "       scoopx cached [package]"
         exit 1
     }
 }
@@ -1283,27 +1426,42 @@ function Invoke-Cache {
 
 # Parse arguments
 $SILENT = $false; $NO_CLEANUP = $false; $NO_CACHE = $false
-$VERBOSE = $false; $ISOLATED = $false; $CACHE_FIX = $false
+$VERBOSE = $false; $ISOLATED = $false; $CACHE_FIX = $false; $JSON_OUT = $false
 $script:SCOOP_FROM = $null; $SCOOP_INDEP = $false; $SCOOP_SKIP_HASH = $false
 $SCOOP_NO_UPDATE = $true; $SCOOP_ARCH = $null
 $PACKAGE = $null; $BIN = $null; $BIN_ARGS = @()
-$SUBCOMMAND = $null; $SUBCOMMAND_ARG = $null
+$SUBCOMMAND = $null; $SUBCOMMAND_ARG = $null; $SUBCOMMAND_ARG2 = $null
 
 $allArgs = $args
 $i = 0
 while ($i -lt $allArgs.Count) {
     $arg = $allArgs[$i]
-    if ($arg -eq 'cache') { $SUBCOMMAND = 'cache'; $i++; if ($i -lt $allArgs.Count) { $SUBCOMMAND_ARG = $allArgs[$i]; if ($SUBCOMMAND_ARG -notin @('info','list','purge','verify')) { $SUBCOMMAND_ARG2 = $SUBCOMMAND_ARG; $SUBCOMMAND_ARG = 'purge' } else { $i++; if ($i -lt $allArgs.Count) { $SUBCOMMAND_ARG2 = $allArgs[$i]; $i++ } } }; continue }
+    if ($arg -eq 'cache') {
+        $SUBCOMMAND = 'cache'; $i++
+        if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') {
+            $SUBCOMMAND_ARG = $allArgs[$i]; $i++
+            if ($SUBCOMMAND_ARG -notin @('info', 'list', 'purge', 'verify')) {
+                # `cache <pkg>` is shorthand for `cache purge <pkg>`
+                $SUBCOMMAND_ARG2 = $SUBCOMMAND_ARG
+                $SUBCOMMAND_ARG = 'purge'
+            } elseif ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') {
+                $SUBCOMMAND_ARG2 = $allArgs[$i]; $i++
+            }
+        }
+        continue
+    }
     if ($arg -eq 'help') { $SUBCOMMAND = 'help'; $i++; if ($i -lt $allArgs.Count) { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }; continue }
     if ($arg -eq 'shortcut') { $SUBCOMMAND = 'shortcut'; $i++; continue }
     if ($arg -eq 'listbin') { $SUBCOMMAND = 'listbin'; $i++; continue }
     if ($arg -eq 'hasbin') { $SUBCOMMAND = 'hasbin'; $i++; continue }
+    if ($arg -eq 'cached' -or $arg -eq 'listcached') { $SUBCOMMAND = 'cached'; $i++; if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }; continue }
     if ($arg -eq '--silent' -or $arg -eq '-q') { $SILENT = $true; $i++; continue }
     if ($arg -eq '--keep') { $NO_CLEANUP = $true; $i++; continue }
     if ($arg -eq '--no-cache' -or $arg -eq '-k') { $NO_CACHE = $true; $i++; continue }
     if ($arg -eq '--verbose') { $VERBOSE = $true; $i++; continue }
     if ($arg -eq '--isolated') { $ISOLATED = $true; $i++; continue }
     if ($arg -eq '--fix') { $CACHE_FIX = $true; $i++; continue }
+    if ($arg -eq '--json') { $JSON_OUT = $true; $i++; continue }
     if ($arg -eq '--help' -or $arg -eq '-h') { Show-Help; exit 0 }
     if ($arg -eq '--independent' -or $arg -eq '-i') { $SCOOP_INDEP = $true; $i++; continue }
     if ($arg -eq '--skip-hash-check' -or $arg -eq '-s') { $SCOOP_SKIP_HASH = $true; $i++; continue }
@@ -1324,8 +1482,15 @@ if (-not $SUBCOMMAND -and -not $BIN -and -not $script:SCOOP_FROM) { Show-Help; e
 switch ($SUBCOMMAND) {
     'cache'    {
         if ($SUBCOMMAND_ARG -eq 'verify') { Verify-Cache -Fix $CACHE_FIX }
+        elseif ($SUBCOMMAND_ARG -eq 'list') { Invoke-Cached -Filter $SUBCOMMAND_ARG2 -AsJson $JSON_OUT; exit 0 }
         else { Invoke-Cache -Subcommand $SUBCOMMAND_ARG -Target $SUBCOMMAND_ARG2 }
         exit $LASTEXITCODE
+    }
+    'cached'   {
+        # Allow both 'cached <filter>' and 'cached --json <filter>'.
+        $filter = if ($SUBCOMMAND_ARG) { $SUBCOMMAND_ARG } else { $BIN }
+        Invoke-Cached -Filter $filter -AsJson $JSON_OUT
+        exit 0
     }
     'help'     { Show-Help -Command $SUBCOMMAND_ARG; exit 0 }
     'shortcut' { Invoke-Shortcut; exit $LASTEXITCODE }

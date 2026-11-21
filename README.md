@@ -17,7 +17,7 @@ scoopx mdcat@2.7.0 README.md
 - **Fast repeat runs** — installs are cached by `package/version/arch` hash and reused.
 - **Reuses what you already have** — manifests come from your existing buckets, and packages already installed in your real Scoop are copied instead of re-downloaded.
 - **Inspection helpers** — `shortcut`, `listbin` and `hasbin` let you discover binaries and use them from scripts.
-- **Cache maintenance** — `cache info`, `cache purge`, `cache verify [--fix]`.
+- **Cache maintenance** — `cached`, `cache info`, `cache purge`, `cache verify [--fix]`.
 - **Single file** — one `.bat` with embedded PowerShell, no dependencies, no install step.
 
 ## Requirements
@@ -61,6 +61,7 @@ scoopx --from <package> <bin> [args...]
 scoopx shortcut <package>
 scoopx listbin <package>
 scoopx hasbin [--from <package>] [binary]
+scoopx cached [package] [--json]
 scoopx cache [info|list|purge|verify] [package]
 ```
 
@@ -73,7 +74,9 @@ scoopx cache [info|list|purge|verify] [package]
 | `shortcut <pkg>` | List the shortcuts a package would install, and choose one to run. |
 | `listbin <pkg>` | List `bin` entries from the package manifest (no install performed). |
 | `hasbin [--from <pkg>] [bin]` | Check whether a binary exists. Prints a result and sets the exit code. |
-| `cache info` / `cache list` | Show cached packages and disk usage. |
+| `cached [pkg] [--json]` | List the applications currently cached (alias for `cache list`). |
+| `cache info` | Show cache usage summary. |
+| `cache list [pkg]` | List cached applications and disk usage; `--json` for scripts. |
 | `cache purge` | Remove the whole cache. |
 | `cache purge <pkg>` | Remove one package from the cache. |
 | `cache verify [--fix]` | Check cache integrity; `--fix` deletes broken entries. |
@@ -92,6 +95,7 @@ scoopx cache [info|list|purge|verify] [package]
 | `--silent`, `-q` | Suppress progress output. |
 | `--keep` | Keep the cache directory after the run. |
 | `--verbose` | Verbose diagnostics. |
+| `--json` | With `cached` / `cache list`: machine-readable output. |
 | `--fix` | With `cache verify`: delete broken entries. |
 | `--help`, `-h` | Show help. |
 
@@ -124,6 +128,10 @@ scoopx listbin 7zip
 if (scoopx hasbin git) { 'git available' }
 if (scoopx hasbin --from 7zip 7zfm -q) { '7zfm available' }
 
+# What is cached right now?
+scoopx cached
+scoopx cached 7zip --json
+
 # Clean up
 scoopx cache info
 scoopx cache verify --fix
@@ -144,6 +152,7 @@ scoopx cache purge
 - Location: `%LOCALAPPDATA%\scoopx\cache\<hash>`
 - Index: `%LOCALAPPDATA%\scoopx\index.json`
 - `--isolated` and `--no-cache` bypass the cache for one run.
+- `cached` (alias `cache list`) prints package, version, arch, size, status and install date; `--json` returns the same data as JSON. Directories without an index entry are reported as `unindexed`.
 - `cache verify` checks directories, junctions (`apps`, `persist`, `cache`, `current`), manifests and `env_add.json`; `--fix` removes broken entries.
 
 ## Exit codes
