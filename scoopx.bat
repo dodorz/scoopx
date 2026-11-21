@@ -63,6 +63,8 @@ function Show-Help {
                 Write-Host "  --keep          Keep cache dir after run"
                 Write-Host "  --no-cache      Skip cache, force re-download"
                 Write-Host "  --verbose       Verbose output"
+                Write-Host ""
+                Write-Host "When the package exposes exactly one bin it is run without asking."
             }
             'cache' {
                 Write-Host "Usage: scoopx cache [info|list|purge|verify] [package]"
@@ -279,6 +281,351 @@ function Resolve-PackageBinary {
     return $null
 }
 
+function Get-ShellExe {
+    # 'scoop' itself is a cmd shim; run it with the PowerShell we are already
+    # running under, falling back to whatever is available.
+    $candidate = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
+    if (Test-Path $candidate) { return $candidate }
+    return $(if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' })
+}
+
+function Get-PackageManifest {
+    # Load a package manifest from the real scoop buckets, falling back to the
+    # buckets junctioned inside the scoopx cache dir.
+    param(
+        [string]$PkgName,
+        [string]$CacheDir
+    )
+    $roots = @()
+    if ($env:SCOOP -and (Test-Path (Join-Path $env:SCOOP 'shims\scoop.cmd'))) { $roots += $env:SCOOP }
+    $userScoop = Join-Path $env:USERPROFILE 'scoop'
+    if (Test-Path (Join-Path $userScoop 'shims\scoop.cmd')) { $roots += $userScoop }
+    if ($CacheDir) { $roots += $CacheDir }
+    foreach ($root in $roots) {
+        $buckets = Join-Path $root 'buckets'
+        if (-not (Test-Path $buckets)) { continue }
+        $file = Get-ChildItem $buckets -Recurse -Filter "$PkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($file) {
+            try { return (Get-Content $file.FullName -Raw | ConvertFrom-Json) } catch {}
+        }
+    }
+    return $null
+}
+
+function Get-PackageItems {
+    # Runnable entries of a package: manifest bin definitions plus shortcuts.
+    param(
+        $Manifest,
+        [string]$AppDir
+    )
+    $items = @()
+    if (-not $Manifest) { return $items }
+    if ($Manifest.bin) {
+        foreach ($binDef in (Get-ManifestBins -Manifest $Manifest)) {
+            $items += [PSCustomObject]@{ Type = 'bin'; Label = $binDef.Label; Exe = $binDef.Exe; Args = $binDef.Args; Path = $null }
+        }
+    }
+    if ($Manifest.shortcuts) {
+        foreach ($sc in $Manifest.shortcuts) {
+            $exe = $sc[0]; $label = $sc[1]
+            $items += [PSCustomObject]@{
+                Type = 'shortcut'; Label = $label
+                Exe  = [IO.Path]::GetFileName($exe)
+                Args = @()
+                Path = Join-Path $AppDir "current\$exe"
+            }
+        }
+    }
+    return $items
+}
+
+function Invoke-PackageItem {
+    # Run one bin/shortcut entry with scoopx's cached environment.
+    param(
+        [string]$CacheDir,
+        [string]$AppDir,
+        $Item,
+        [array]$ExtraArgs = @()
+    )
+    $entry = $Item
+    $extra = $ExtraArgs
+    Run-WithEnv -CacheDir $CacheDir -ScriptBlock {
+        if ($entry.Type -eq 'bin') {
+            $src = Resolve-PackageBinary -AppDir $AppDir -CacheDir $CacheDir -ExePath $entry.Exe -Label $entry.Label
+            if (-not $src) {
+                $tried = Get-PackageBinaryCandidates -AppDir $AppDir -CacheDir $CacheDir -ExePath $entry.Exe -Label $entry.Label
+                Write-Host "Not found: $($entry.Exe) (bin '$($entry.Label)')" -ForegroundColor Red
+                Write-Host ("  Tried: " + ($tried -join ' ; ')) -ForegroundColor Red
+                Write-Host "  Also searched under: $(Join-Path $AppDir 'current')" -ForegroundColor Red
+                exit 1
+            }
+            & $src @($entry.Args + $extra)
+        } else {
+            $src = Resolve-PackageBinary -AppDir $AppDir -CacheDir $CacheDir -ExePath $entry.Exe -Label $null
+            if (-not $src) {
+                $tried = Get-PackageBinaryCandidates -AppDir $AppDir -CacheDir $CacheDir -ExePath $entry.Exe -Label $null
+                Write-Host "Not found: shortcut '$($entry.Label)' ($($entry.Exe))" -ForegroundColor Red
+                Write-Host ("  Tried: " + ($tried -join ' ; ')) -ForegroundColor Red
+                exit 1
+            }
+            & $src
+        }
+    }
+    return $LASTEXITCODE
+}
+
+function Get-UserEnvSnapshot {
+    # Current user's persistent environment (HKCU\Environment). Scoop's
+    # env_set / env_add_path / PSModulePath helpers write here, which would
+    # leak a temporary install into the real system.
+    $snap = @{}
+    try {
+        $key = Get-Item 'HKCU:\Environment' -ErrorAction Stop
+        foreach ($name in $key.GetValueNames()) {
+            $raw = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $snap[$name] = [PSCustomObject]@{
+                Value = $raw
+                Kind  = $key.GetValueKind($name)
+            }
+        }
+    } catch {}
+    return $snap
+}
+
+function Restore-UserEnvFromSnapshot {
+    # Undo persistent environment changes made by a temporary install.
+    param([hashtable]$Snapshot)
+    if (-not $Snapshot) { return 0 }
+    $changed = 0
+    try {
+        $key = Get-Item 'HKCU:\Environment' -ErrorAction Stop
+        $now = @{}
+        foreach ($name in $key.GetValueNames()) {
+            $now[$name] = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        }
+        foreach ($name in @($now.Keys)) {
+            if (-not $Snapshot.ContainsKey($name)) {
+                $key.DeleteValue($name, $false)
+                $changed++
+                if ($VERBOSE) { Write-Host "[verbose] Removed temp env var: $name" }
+                continue
+            }
+            $orig = $Snapshot[$name]
+            if ("$($now[$name])" -ne "$($orig.Value)") {
+                $key.SetValue($name, $orig.Value, $orig.Kind)
+                $changed++
+                if ($VERBOSE) { Write-Host "[verbose] Restored env var: $name" }
+            }
+        }
+    } catch {}
+    return $changed
+}
+
+function Redirect-ScoopAppsFolder {
+    # Scoop's create_startmenu_shortcuts() always writes to
+    # "<Start Menu>\Programs\Scoop Apps" and ignores $env:SCOOP, so during a
+    # throwaway install that folder is moved aside and replaced by a junction to
+    # <cache>\shortcuts. Scoop therefore writes its .lnk files into the cache
+    # instead of the real Start Menu. Returns state for Restore-ScoopAppsFolder.
+    param([string]$CacheDir)
+    $state = [PSCustomObject]@{ Folder = $null; Backup = $null; Redirected = $false }
+    $folder = Get-ScoopAppsFolder
+    if (-not $folder) { return $state }
+    $state.Folder = $folder
+
+    $existed = Test-Path $folder
+    if ($existed) {
+        $backup = "$folder.scoopx-backup"
+        Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            Move-Item -LiteralPath $folder -Destination $backup -Force -ErrorAction Stop
+            $state.Backup = $backup
+        } catch {
+            # Could not relocate it (locked?): leave it in place and let the
+            # snapshot/rollback pass handle whatever scoop writes there.
+            if ($VERBOSE) { Write-Host "[verbose] Could not move 'Scoop Apps' aside: $($_.Exception.Message)" -ForegroundColor Yellow }
+            return $state
+        }
+    }
+
+    $target = Join-Path $CacheDir 'shortcuts'
+    New-Item -ItemType Directory -Path $target -Force -ErrorAction SilentlyContinue | Out-Null
+    if (-not (Test-Path $folder)) {
+        try {
+            New-Item -ItemType Junction -Path $folder -Target $target -Force -ErrorAction Stop | Out-Null
+            $state.Redirected = $true
+            if ($VERBOSE) { Write-Host "[verbose] Redirected '$folder' -> $target" }
+        } catch {
+            if ($VERBOSE) { Write-Host "[verbose] Could not redirect 'Scoop Apps': $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
+    }
+    return $state
+}
+
+function Restore-ScoopAppsFolder {
+    # Undo Redirect-ScoopAppsFolder: drop the junction (and the shortcuts written
+    # through it) and put the real Scoop Apps folder back exactly as it was.
+    param($State)
+    if (-not $State -or -not $State.Folder) { return }
+    $folder = $State.Folder
+
+    if (-not (Test-Path $folder)) { return }
+    $item = Get-Item $folder -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+    } elseif ($State.Backup) {
+        # Backup exists but the junction was never made: move aside whatever is
+        # there now (scoop may have recreated the folder) before restoring.
+        $tmp = "$folder.scoopx-tmp"
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $folder -Destination $tmp -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($State.Backup -and (Test-Path $State.Backup)) {
+        Move-Item -LiteralPath $State.Backup -Destination $folder -Force -ErrorAction SilentlyContinue
+        if ($VERBOSE) { Write-Host "[verbose] Restored '$folder'" }
+    }
+}
+
+function Get-FileHashString {
+    param([string]$Path)
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $stream = [IO.File]::OpenRead($Path)
+        try { return [Convert]::ToBase64String($sha.ComputeHash($stream)) }
+        finally { $stream.Dispose(); $sha.Dispose() }
+    } catch { return $null }
+}
+
+function Get-ScoopAppsFolder {
+    # The folder Scoop uses for its own shortcuts ("Start Menu\Programs\Scoop Apps").
+    try {
+        $startMenu = [Environment]::GetFolderPath('StartMenu')
+        if (-not $startMenu) { return $null }
+        return (Join-Path (Join-Path $startMenu 'Programs') 'Scoop Apps')
+    } catch { return $null }
+}
+
+function Get-ShortcutFolders {
+    # Folders where Scoop (or a package installer) drops .lnk files: per-user and
+    # machine-wide Start Menu, plus per-user and machine-wide Desktop.
+    $folders = @()
+    foreach ($name in @('StartMenu', 'CommonStartMenu', 'Desktop', 'CommonDesktopDirectory')) {
+        try {
+            $root = [Environment]::GetFolderPath($name)
+            if ($root -and (Test-Path $root) -and -not ($folders -contains $root)) { $folders += $root }
+        } catch {}
+    }
+    return $folders
+}
+
+function Get-ShortcutSnapshot {
+    # Record every .lnk the user can see, with a content hash and a backup copy,
+    # so a temporary install can be rolled back byte-for-byte.
+    param([string]$BackupDir)
+    $map = @{}
+    $files = @()
+    foreach ($root in (Get-ShortcutFolders)) {
+        $files += Get-ChildItem $root -Recurse -File -Filter '*.lnk' -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName }
+    }
+    foreach ($f in $files) {
+        if ($map.ContainsKey($f)) { continue }
+        $hash = Get-FileHashString -Path $f
+        if (-not $hash) { continue }
+        $map[$f] = [PSCustomObject]@{ Hash = $hash; Backup = $null }
+    }
+
+    if ($BackupDir -and $map.Count -gt 0) {
+        $n = 0
+        foreach ($f in @($map.Keys)) {
+            if (-not (Test-Path $BackupDir)) {
+                New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction SilentlyContinue | Out-Null
+            }
+            $n++
+            $copy = Join-Path $BackupDir "$n.lnk"
+            try {
+                Copy-Item -LiteralPath $f -Destination $copy -Force -ErrorAction Stop
+                $map[$f].Backup = $copy
+            } catch {}
+        }
+    }
+    return $map
+}
+
+function Restore-ShortcutsAfterInstall {
+    # Remove shortcuts a temporary install created in the real Start Menu /
+    # Desktop, and restore any pre-existing shortcut it overwrote. New shortcuts
+    # are moved into the cache dir so they remain inspectable. Runs after the
+    # Scoop Apps folder has been restored, so untouched shortcuts simply hash
+    # the same as their snapshot and are left alone.
+    # Returns the number of shell shortcuts that were affected.
+    param(
+        $Before,
+        [string]$DestDir
+    )
+    if ($null -eq $Before) { return 0 }
+    $affected = 0
+
+    foreach ($root in (Get-ShortcutFolders)) {
+        $files = @(Get-ChildItem $root -Recurse -File -Filter '*.lnk' -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName })
+        foreach ($f in $files) {
+            $hash = Get-FileHashString -Path $f
+            if ($Before.ContainsKey($f)) {
+                # Pre-existing shortcut: only act when its target was rewritten.
+                # If it cannot be hashed right now, leave it alone.
+                if (-not $hash -or $hash -eq $Before[$f].Hash) { continue }
+                $backup = $Before[$f].Backup
+                if ($backup -and (Test-Path $backup)) {
+                    try {
+                        Copy-Item -LiteralPath $backup -Destination $f -Force -ErrorAction Stop
+                        $affected++
+                        if ($VERBOSE) { Write-Host "[verbose] Restored pre-existing shortcut: $f" }
+                        continue
+                    } catch {}
+                }
+            }
+
+            # New shortcut: get it out of the user's menus.
+            New-Item -ItemType Directory -Path $DestDir -Force -ErrorAction SilentlyContinue | Out-Null
+            $affected++
+
+            $leaf = [IO.Path]::GetFileName($f)
+            $dest = Join-Path $DestDir $leaf
+            if (Test-Path $dest) {
+                $dest = Join-Path $DestDir ("{0}-{1}.lnk" -f [IO.Path]::GetFileNameWithoutExtension($leaf), [guid]::NewGuid().ToString('N').Substring(0, 8))
+            }
+            try {
+                Move-Item -LiteralPath $f -Destination $dest -Force -ErrorAction Stop
+                if ($VERBOSE) { Write-Host "[verbose] Removed shortcut from real menus: $f" }
+            } catch {
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    # Drop the now-empty folders scoop leaves behind in "Start Menu\Programs\Scoop Apps".
+    foreach ($name in @('StartMenu', 'CommonStartMenu')) {
+        try {
+            $root = [Environment]::GetFolderPath($name)
+            if (-not $root) { continue }
+            $scoopApps = Join-Path (Join-Path $root 'Programs') 'Scoop Apps'
+            if (-not (Test-Path $scoopApps)) { continue }
+            for ($i = 0; $i -lt 5; $i++) {
+                $empty = @(Get-ChildItem $scoopApps -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+                    Sort-Object { $_.FullName.Length } -Descending |
+                    Where-Object { -not (Get-ChildItem $_.FullName -Force -ErrorAction SilentlyContinue) })
+                if ($empty.Count -eq 0) { break }
+                foreach ($d in $empty) { Remove-Item -LiteralPath $d.FullName -Force -Recurse -ErrorAction SilentlyContinue }
+            }
+        } catch {}
+    }
+
+    return $affected
+}
+
 function Install-Package {
     param(
         [string]$PkgSpec,
@@ -481,64 +828,83 @@ function Install-Package {
             }
         }
         if (-not $alreadyInstalled) {
+            # Build scoop install command
+            $scoopArgs = @('install')
+            if ($SCOOP_INDEP) { $scoopArgs += '--independent' }
+            if ($SCOOP_SKIP_HASH) { $scoopArgs += '--skip-hash-check' }
+            if ($SCOOP_NO_UPDATE) { $scoopArgs += '--no-update-scoop' }
+            if ($SCOOP_ARCH) { $scoopArgs += '--arch'; $scoopArgs += $SCOOP_ARCH }
+            if ($PkgSpec) { $scoopArgs += $PkgSpec } else { $scoopArgs += $PkgName }
 
-        # Build scoop install command
-        $scoopArgs = @('install')
-        if ($SCOOP_INDEP) { $scoopArgs += '--independent' }
-        if ($SCOOP_SKIP_HASH) { $scoopArgs += '--skip-hash-check' }
-        if ($SCOOP_NO_UPDATE) { $scoopArgs += '--no-update-scoop' }
-        if ($SCOOP_ARCH) { $scoopArgs += '--arch'; $scoopArgs += $SCOOP_ARCH }
-        if ($PkgSpec) { $scoopArgs += $PkgSpec } else { $scoopArgs += $PkgName }
+            $tmpOut = Join-Path $env:TEMP "scoopx_out_$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
+            $origScoop = $env:SCOOP
+            $origScoopCache = $env:SCOOP_CACHE
+            $origScoopCacheDir = $env:SCOOP_CACHE_DIR
+            $origUserEnv = Get-UserEnvSnapshot
+            $origMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+            $shortcutBefore = Get-ShortcutSnapshot -BackupDir (Join-Path $cacheDir 'shortcuts-backup')
 
-        $tmpOut = Join-Path $env:TEMP "scoopx_out_$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
-        $origScoop = $env:SCOOP
-        $origScoopCache = $env:SCOOP_CACHE
-        $origScoopCacheDir = $env:SCOOP_CACHE_DIR
-        $origUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        $origMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-        $env:SCOOP = $cacheDir
-        if ($ISOLATED) {
-            $isolatedCache = Join-Path $cacheDir 'cache'
-            if (-not (Test-Path $isolatedCache)) {
+            $env:SCOOP = $cacheDir
+            if ($ISOLATED) {
+                $isolatedCache = Join-Path $cacheDir 'cache'
                 New-Item -ItemType Directory -Path $isolatedCache -Force -ErrorAction SilentlyContinue | Out-Null
+                $env:SCOOP_CACHE = $isolatedCache
+                $env:SCOOP_CACHE_DIR = $isolatedCache
+            } else {
+                $downloadCacheDir = if ($realCache) { $realCache } else { Join-Path $SCOOPX_DATA 'cache' }
+                $env:SCOOP_CACHE = $downloadCacheDir
+                $env:SCOOP_CACHE_DIR = $downloadCacheDir
             }
-            $env:SCOOP_CACHE = $isolatedCache
-            $env:SCOOP_CACHE_DIR = $isolatedCache
-        } else {
-            $downloadCacheDir = if ($realCache) { $realCache } else { Join-Path $SCOOPX_DATA 'cache' }
-            $env:SCOOP_CACHE = $downloadCacheDir
-            $env:SCOOP_CACHE_DIR = $downloadCacheDir
-        }
-        $scoopCmd = "scoop " + ($scoopArgs -join ' ')
-        $proc = Start-Process -FilePath 'pwsh' -ArgumentList @('-NoProfile', '-Command', $scoopCmd) -NoNewWindow -Wait -RedirectStandardOutput $tmpOut -RedirectStandardError "$tmpOut.err" -PassThru
-        $env:SCOOP = $origScoop
-        $env:SCOOP_CACHE = $origScoopCache
-        $env:SCOOP_CACHE_DIR = $origScoopCacheDir
-        $currentUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        if ($currentUserPath -ne $origUserPath) {
-            [Environment]::SetEnvironmentVariable('Path', $origUserPath, 'User')
-            if ($VERBOSE) { Write-Host "[verbose] Restored User PATH (scoop modified it)" }
-        }
-        $currentMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-        if ($currentMachinePath -ne $origMachinePath) {
-            [Environment]::SetEnvironmentVariable('Path', $origMachinePath, 'Machine')
-            if ($VERBOSE) { Write-Host "[verbose] Restored Machine PATH (scoop modified it)" }
-        }
-        $scoopOutput = @()
-        if (Test-Path $tmpOut) { $scoopOutput += Get-Content $tmpOut }
-        if (Test-Path "$tmpOut.err") { $scoopOutput += Get-Content "$tmpOut.err" }
-        Remove-Item $tmpOut, "$tmpOut.err" -Force -ErrorAction SilentlyContinue
-        $scoopOutput | Where-Object { $_ -notmatch 'Copy-Item|shim\.exe' } | Out-Null
-        $LASTEXITCODE = $proc.ExitCode
 
-        # If scoop says already installed, copy from real scoop
-        $alreadyInstalled = $scoopOutput | Where-Object { $_ -match 'already installed' }
-        if ($alreadyInstalled -and $scoopReal) {
-            $realPkgDir = Join-Path (Join-Path $scoopReal 'apps') $parsed.Name
-            if (Test-Path $realPkgDir) {
-                Write-Host "[verbose] Scoop says already installed, will copy from real scoop" -ForegroundColor Cyan
+            $proc = $null
+            $scoopAppsState = $null
+            try {
+                # Keep Scoop's own "Start Menu\Programs\Scoop Apps" folder out of the
+                # picture while the throwaway install runs (see Redirect-ScoopAppsFolder).
+                $scoopAppsState = Redirect-ScoopAppsFolder -CacheDir $cacheDir
+                $proc = Start-Process -FilePath (Get-ShellExe) `
+                    -ArgumentList @('-NoProfile', '-Command', ('scoop ' + ($scoopArgs -join ' '))) `
+                    -NoNewWindow -Wait -RedirectStandardOutput $tmpOut -RedirectStandardError "$tmpOut.err" -PassThru
+            } finally {
+                Restore-ScoopAppsFolder -State $scoopAppsState
+                $env:SCOOP = $origScoop
+                $env:SCOOP_CACHE = $origScoopCache
+                $env:SCOOP_CACHE_DIR = $origScoopCacheDir
+
+                $currentMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+                if ($currentMachinePath -ne $origMachinePath) {
+                    try {
+                        [Environment]::SetEnvironmentVariable('Path', $origMachinePath, 'Machine')
+                        if ($VERBOSE) { Write-Host "[verbose] Restored machine PATH (scoop modified it)" }
+                    } catch {
+                        if ($VERBOSE) { Write-Host "[verbose] Could not restore machine PATH: $($_.Exception.Message)" -ForegroundColor Yellow }
+                    }
+                }
+                $envRestored = Restore-UserEnvFromSnapshot -Snapshot $origUserEnv
+                if ($envRestored -gt 0 -and $VERBOSE) {
+                    Write-Host "[verbose] Restored $envRestored persistent environment value(s)"
+                }
+                $affectedShortcuts = Restore-ShortcutsAfterInstall -Before $shortcutBefore -DestDir (Join-Path $cacheDir 'shortcuts')
+                Remove-Item (Join-Path $cacheDir 'shortcuts-backup') -Recurse -Force -ErrorAction SilentlyContinue
+                if ($affectedShortcuts -gt 0 -and -not $SILENT) {
+                    Write-Host "`r[scoopx] Reverted $affectedShortcuts Start Menu/Desktop shortcut(s).              "
+                }
             }
-        }
+
+            $scoopOutput = @()
+            if (Test-Path $tmpOut) { $scoopOutput += Get-Content $tmpOut }
+            if (Test-Path "$tmpOut.err") { $scoopOutput += Get-Content "$tmpOut.err" }
+            Remove-Item $tmpOut, "$tmpOut.err" -Force -ErrorAction SilentlyContinue
+            $LASTEXITCODE = if ($proc) { $proc.ExitCode } else { 1 }
+
+            # If scoop says already installed, note that the cached copy comes from real scoop
+            $alreadyInstalled = $scoopOutput | Where-Object { $_ -match 'already installed' }
+            if ($alreadyInstalled -and $scoopReal) {
+                $realPkgDir = Join-Path (Join-Path $scoopReal 'apps') $parsed.Name
+                if (Test-Path $realPkgDir -and $VERBOSE) {
+                    Write-Host "[verbose] Scoop says already installed, will copy from real scoop" -ForegroundColor Cyan
+                }
+            }
         }
 
         if ($LASTEXITCODE -eq 0) {
@@ -777,42 +1143,8 @@ function Invoke-InstallList {
     if (-not $cacheDir) { exit 1 }
 
     $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
-    $items = @()
-
-    # Find manifest from real scoop's buckets
-    $scoopReal = $null
-    if ($env:SCOOP -and (Test-Path (Join-Path $env:SCOOP 'shims\scoop.cmd'))) { $scoopReal = $env:SCOOP }
-    if (-not $scoopReal) {
-        $userScoop = Join-Path $env:USERPROFILE 'scoop'
-        if (Test-Path (Join-Path $userScoop 'shims\scoop.cmd')) { $scoopReal = $userScoop }
-    }
-
-    $m = $null
-    if ($scoopReal) {
-        $manifest = Get-ChildItem (Join-Path $scoopReal 'buckets') -Recurse -Filter "$pkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($manifest) { $m = Get-Content $manifest.FullName -Raw | ConvertFrom-Json }
-    }
-    # Fallback: try cache dir buckets
-    if (-not $m) {
-        $manifest = Get-ChildItem (Join-Path $cacheDir 'buckets') -Recurse -Filter "$pkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($manifest) { $m = Get-Content $manifest.FullName -Raw | ConvertFrom-Json }
-    }
-
-    if ($m) {
-        if ($m.bin) {
-            foreach ($binDef in (Get-ManifestBins -Manifest $m)) {
-                $items += [PSCustomObject]@{Type='bin'; Label=$binDef.Label; Exe=$binDef.Exe; Args=$binDef.Args; Path=$null}
-            }
-        }
-        if ($m.shortcuts) {
-            foreach ($s in $m.shortcuts) {
-                $exe = $s[0]; $label = $s[1]
-                $exeName = [IO.Path]::GetFileName($exe)
-                $src = Join-Path $appDir "current\$exe"
-                $items += [PSCustomObject]@{Type='shortcut'; Label=$label; Exe=$exeName; Args=@(); Path=$src}
-            }
-        }
-    }
+    $m = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
+    $items = @(Get-PackageItems -Manifest $m -AppDir $appDir)
 
     if ($items.Count -eq 0) { Write-Host "No bins or shortcuts found for '$pkg'."; exit 1 }
 
@@ -835,30 +1167,8 @@ function Invoke-InstallList {
     }
     if (-not $selected) { Write-Host "Invalid selection."; exit 1 }
 
-    Run-WithEnv -CacheDir $cacheDir -ScriptBlock {
-        $src = $null
-        if ($selected.Type -eq 'bin') {
-            $src = Resolve-PackageBinary -AppDir $appDir -CacheDir $cacheDir -ExePath $selected.Exe -Label $selected.Label
-            if (-not $src) {
-                $tried = Get-PackageBinaryCandidates -AppDir $appDir -CacheDir $cacheDir -ExePath $selected.Exe -Label $selected.Label
-                Write-Host "Not found: $($selected.Exe) (bin '$($selected.Label)')" -ForegroundColor Red
-                Write-Host ("  Tried: " + ($tried -join ' ; ')) -ForegroundColor Red
-                Write-Host "  Also searched under: $(Join-Path $appDir 'current')" -ForegroundColor Red
-                exit 1
-            }
-            & $src $selected.Args
-        } else {
-            $src = Resolve-PackageBinary -AppDir $appDir -CacheDir $cacheDir -ExePath $selected.Exe -Label $null
-            if (-not $src) {
-                $tried = Get-PackageBinaryCandidates -AppDir $appDir -CacheDir $cacheDir -ExePath $selected.Exe -Label $null
-                Write-Host "Not found: shortcut '$($selected.Label)' ($($selected.Exe))" -ForegroundColor Red
-                Write-Host ("  Tried: " + ($tried -join ' ; ')) -ForegroundColor Red
-                exit 1
-            }
-            & $src
-        }
-    }
-    exit $LASTEXITCODE
+    $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected -ExtraArgs $BIN_ARGS
+    exit $rc
 }
 
 function Invoke-InstallRun {
@@ -872,22 +1182,7 @@ function Invoke-InstallRun {
     if (-not $cacheDir) { exit 1 }
 
     # Read manifest to resolve the binary properly
-    $scoopReal = $null
-    if ($env:SCOOP -and (Test-Path (Join-Path $env:SCOOP 'shims\scoop.cmd'))) { $scoopReal = $env:SCOOP }
-    if (-not $scoopReal) {
-        $userScoop = Join-Path $env:USERPROFILE 'scoop'
-        if (Test-Path (Join-Path $userScoop 'shims\scoop.cmd')) { $scoopReal = $userScoop }
-    }
-
-    $m = $null
-    if ($scoopReal) {
-        $manifestFile = Get-ChildItem (Join-Path $scoopReal 'buckets') -Recurse -Filter "$pkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($manifestFile) { $m = Get-Content $manifestFile.FullName -Raw | ConvertFrom-Json }
-    }
-    if (-not $m) {
-        $manifestFile = Get-ChildItem (Join-Path $cacheDir 'buckets') -Recurse -Filter "$pkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($manifestFile) { $m = Get-Content $manifestFile.FullName -Raw | ConvertFrom-Json }
-    }
+    $m = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
 
     $binPath = $null
     $binArgs = @()
@@ -948,33 +1243,14 @@ function Invoke-Shortcut {
     if (-not $cacheDir) { exit 1 }
 
     $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
-    $items = @()
-
-    # Find manifest from real scoop's buckets
-    $scoopReal = $null
-    if ($env:SCOOP -and (Test-Path (Join-Path $env:SCOOP 'shims\scoop.cmd'))) { $scoopReal = $env:SCOOP }
-    if (-not $scoopReal) {
-        $userScoop = Join-Path $env:USERPROFILE 'scoop'
-        if (Test-Path (Join-Path $userScoop 'shims\scoop.cmd')) { $scoopReal = $userScoop }
-    }
-
-    $m = $null
-    if ($scoopReal) {
-        $manifest = Get-ChildItem (Join-Path $scoopReal 'buckets') -Recurse -Filter "$pkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($manifest) { $m = Get-Content $manifest.FullName -Raw | ConvertFrom-Json }
-    }
-    if (-not $m) {
-        $manifest = Get-ChildItem (Join-Path $cacheDir 'buckets') -Recurse -Filter "$pkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($manifest) { $m = Get-Content $manifest.FullName -Raw | ConvertFrom-Json }
-    }
-
-    if ($m -and $m.shortcuts) {
-        foreach ($s in $m.shortcuts) {
-            $exe = $s[0]; $label = $s[1]
-            $items += [PSCustomObject]@{Label=$label; Exe=[IO.Path]::GetFileName($exe); Path=Join-Path $appDir "current\$exe"}
-        }
-    }
+    $m = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
+    $items = @(Get-PackageItems -Manifest $m -AppDir $appDir | Where-Object { $_.Type -eq 'shortcut' })
     if ($items.Count -eq 0) { Write-Host "No shortcuts found for '$pkg'."; exit 1 }
+
+    if ($items.Count -eq 1) {
+        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $items[0]
+        exit $rc
+    }
 
     Write-Host "`nShortcuts in ${pkg}:`n"
     for ($i = 0; $i -lt $items.Count; $i++) {
@@ -992,17 +1268,8 @@ function Invoke-Shortcut {
     }
     if (-not $selected) { Write-Host "Invalid selection."; exit 1 }
 
-    Run-WithEnv -CacheDir $cacheDir -ScriptBlock {
-        $src = Resolve-PackageBinary -AppDir $appDir -CacheDir $cacheDir -ExePath $selected.Exe -Label $null
-        if (-not $src) {
-            $tried = Get-PackageBinaryCandidates -AppDir $appDir -CacheDir $cacheDir -ExePath $selected.Exe -Label $null
-            Write-Host "Not found: shortcut '$($selected.Label)' ($($selected.Exe))" -ForegroundColor Red
-            Write-Host ("  Tried: " + ($tried -join ' ; ')) -ForegroundColor Red
-            exit 1
-        }
-        & $src
-    }
-    exit $LASTEXITCODE
+    $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected
+    exit $rc
 }
 
 function Invoke-ListBin {
@@ -1013,21 +1280,8 @@ function Invoke-ListBin {
     $parsed = Get-PackageSpec -Spec $pkg
     $pkgName = $parsed.Name
 
-    # Find manifest from real scoop's buckets (no installation needed)
-    $scoopReal = $null
-    if ($env:SCOOP -and (Test-Path (Join-Path $env:SCOOP 'shims\scoop.cmd'))) { $scoopReal = $env:SCOOP }
-    if (-not $scoopReal) {
-        $userScoop = Join-Path $env:USERPROFILE 'scoop'
-        if (Test-Path (Join-Path $userScoop 'shims\scoop.cmd')) { $scoopReal = $userScoop }
-    }
-    if (-not $scoopReal) {
-        Write-Host "ERROR: scoop not found. Install: https://scoop.sh"
-        exit 1
-    }
-
-    $m = $null
-    $manifest = Get-ChildItem (Join-Path $scoopReal 'buckets') -Recurse -Filter "$pkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($manifest) { $m = Get-Content $manifest.FullName -Raw | ConvertFrom-Json }
+    # Manifest lookup does not install anything.
+    $m = Get-PackageManifest -PkgName $pkgName
     if (-not $m) { Write-Host "ERROR: Package '$pkg' not found in scoop buckets."; exit 1 }
 
     $bins = Get-ManifestBins -Manifest $m
@@ -1053,23 +1307,11 @@ function Invoke-HasBin {
         $parsed = Get-PackageSpec -Spec $pkg
         $pkgName = $parsed.Name
 
-        $scoopReal = $null
-        if ($env:SCOOP -and (Test-Path (Join-Path $env:SCOOP 'shims\scoop.cmd'))) { $scoopReal = $env:SCOOP }
-        if (-not $scoopReal) {
-            $userScoop = Join-Path $env:USERPROFILE 'scoop'
-            if (Test-Path (Join-Path $userScoop 'shims\scoop.cmd')) { $scoopReal = $userScoop }
-        }
-        if (-not $scoopReal) {
-            Write-Host "ERROR: scoop not found. Install: https://scoop.sh"
-            exit 1
-        }
-
-        $manifestFile = Get-ChildItem (Join-Path $scoopReal 'buckets') -Recurse -Filter "$pkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $manifestFile) {
+        $m = Get-PackageManifest -PkgName $pkgName
+        if (-not $m) {
             if (-not $SILENT) { Write-Host "${pkgName}: package not found in scoop buckets" -ForegroundColor Red }
             exit 1
         }
-        $m = Get-Content $manifestFile.FullName -Raw | ConvertFrom-Json
 
         if (-not $target) {
             if (-not $SILENT) { Write-Host "${pkgName}: found (package)" }
