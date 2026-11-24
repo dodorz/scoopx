@@ -93,12 +93,13 @@ scoopx cache [info|list|purge|verify] [package]
 
 | Option | Description |
 |---|---|
-| `-i`, `--independent` | Do not install dependencies. |
+| `--deps <mode>` | How dependencies are handled: `real` (default), `none`, `scoopx`. See below. |
+| `-i`, `--independent` | Tell Scoop not to install dependencies at all (its own `--independent`); `--deps` is ignored. |
 | `-k`, `--no-cache` | Do not use the download cache. |
 | `-s`, `--skip-hash-check` | Skip hash validation. |
 | `-u`, `--no-update-scoop` | Do not update Scoop before installing. |
 | `-a`, `--arch <arch>` | Force an architecture (`64bit`, `32bit`, `arm64`). |
-| `--isolated` | Do not reuse the system Scoop `apps` / `persist` / download cache. |
+| `--isolated` | Do not reuse the system Scoop `apps` / `persist` / download cache. Implies `--deps none` unless `--deps` is given. |
 | `--silent`, `-q` | Suppress progress output. |
 | `--keep` | Keep the cache directory after the run. |
 | `--verbose` | Verbose diagnostics. |
@@ -127,6 +128,22 @@ case-insensitive substring of either. A trailing `.lnk` is ignored, so
 `scoopx --from 7zip '7-Zip File Manager.lnk'` run the same shortcut. Bins still
 win when a name matches a bin exactly.
 
+### Dependency reuse (`--deps`)
+
+A temporary install normally brings its own copy of every dependency (and of
+Scoop's install helpers: `7zip`, `lessmsi`, `innounp`). Those copies are small but
+repeated in every cache root. `--deps` controls what happens instead:
+
+| Mode | What is reused | Use when |
+|---|---|---|
+| `real` (default) | Dependencies already installed in **your Scoop** are put into the cache root as junctions; only missing ones are installed | almost always — Windows app dependencies are usually just DLLs and helpers |
+| `none` | Nothing; a private copy is installed each time | the dependency's behaviour must not depend on your real Scoop; also the default when `--isolated` is given |
+| `scoopx` | `real`, plus any copy found in **another scoopx cache root** | a dependency was already fetched by an earlier run |
+
+The junctions stay in place so the app can load its dependencies at run time,
+and they point at the real Scoop, so uninstalling a package from the real Scoop
+later leaves a dangling junction — `scoopx cache verify` reports that.
+
 ## Examples
 
 ```powershell
@@ -147,6 +164,10 @@ scoopx listbin 7zip
 # Get the absolute path of a bin (the package is cached, nothing is run)
 $sevenZip = scoopx binpath 7zip 7zFM -q
 scoopx binpath aria2            # a package with a single bin is enough
+
+# Dependencies: reuse the ones already installed in your Scoop (default)
+scoopx binpath 7zip 7zFM -q --verbose     # prints "Reusing ..."
+scoopx --from qrencode qrencode --deps none   # install a private copy instead
 
 # Audit the shortcuts scoopx owns (add --system to include the real Start Menu)
 scoopx links
@@ -182,7 +203,7 @@ scoopx cache purge
 - Index: `%LOCALAPPDATA%\scoopx\index.json`
 - `--isolated` and `--no-cache` bypass the cache for one run.
 - `cached` (alias `cache list`) prints package, version, arch, size, status and install date; `--json` returns the same data as JSON. Directories without an index entry are reported as `unindexed`.
-- `cache verify` checks directories, junctions (`apps`, `persist`, `cache`, `current`), manifests and `env_add.json`; `--fix` removes broken entries.
+- `cache verify` checks directories, junctions (`apps`, `persist`, `cache`, `current`), manifests and `env_add.json`; `--fix` removes broken entries. It also reports a reused dependency junction whose target has gone (e.g. you uninstalled that package from your real Scoop).
 - `links` audits the shortcuts scoopx owns under `%LOCALAPPDATA%\scoopx\shortcuts`: targets that no longer exist (`dead`), targets that work but sit in another package's cache root (`drift`), and links still visible in the real Start Menu/Desktop (`stray`, needs `--system`). `links fix` rewrites the target to the package's own cache root, relocates dead targets when the same file exists elsewhere, and moves stray links into the store. Every change is appended to `%LOCALAPPDATA%\scoopx\links-fix.tsv`.
 
 See [docs/scoopx.md](docs/scoopx.md) for the full design write-up.

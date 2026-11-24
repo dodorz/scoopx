@@ -73,7 +73,10 @@ the script can still resolve its own location.
    - `apps\` is *always* a plain directory (never a junction) so an install
      cannot write into your real `apps`;
    - `persist\` and the download `cache\` are junctioned to the real Scoop
-     unless `--isolated` is used.
+     unless `--isolated` is used;
+   - with `--deps real` (the default) dependencies already installed in your
+     Scoop are pre-placed in `apps\` as junctions, so `scoop install` skips its
+     own copies (see 2.4b).
 5. **Cache hit?** If the cache directory exists and the package is really
    installed there (a `current` junction or a version directory), skip the
    install. A broken/partial entry is detected and reinstalled.
@@ -162,6 +165,45 @@ canonical root, keeps the working directory at the same depth below
 new target automatically), and moves `stray` links into the store. Every
 change is appended to `%LOCALAPPDATA%\scoopx\links-fix.tsv` so it can be undone.
 
+### 2.4b Dependency reuse (`--deps`)
+
+A temporary install normally unpacks its own copy of every dependency, and of
+Scoop's install helpers (`7zip`, `lessmsi`, `innounp`, ...). Those copies are
+small but repeated in every cache root: on a machine with a dozen such roots that
+was ~120 MB of duplicates.
+
+`Install-Package` therefore resolves the package's dependency list first — by
+asking Scoop itself (`scoop depends <pkg>` run against an empty root, so helpers
+Scoop would install are included) — and then pre-places any dependency that is
+already installed as a **junction inside `<cache>\apps\`**:
+
+```
+<cache>\apps\7zip       -> C:\Users\...\Scoop\apps\7zip   (junction)
+<cache>\apps\lessmsi    -> C:\Users\...\Scoop\apps\lessmsi (junction)
+<cache>\apps\qrencode    (real directory, just unpacked)
+```
+
+Scoop's `installed()` / `prune_installed()` only look at whether a package
+directory exists in `apps\`, so `scoop install` then skips those dependencies
+instead of unpacking duplicates — no Scoop patch is needed.
+
+| `--deps` | Reused from | Notes |
+|---|---|---|
+| `real` (default) | your real Scoop only | what almost every Windows package needs |
+| `none` | nothing | private copy per cache root; `--isolated` and `-i` imply this |
+| `scoopx` | real Scoop, then other scoopx cache roots | opt-in because the link crosses cache roots |
+
+Consequences worth knowing:
+
+- The junctions stay in place: the app loads its dependency DLLs at run time.
+- They point at your real Scoop, so uninstalling that package from the real
+  Scoop leaves a dangling junction; `scoopx cache verify` reports it as
+  `reused dependency '...' dangles -> ...`.
+- `scoopx cache purge` deletes only the cache root; the dependency copies in the
+  real Scoop are never touched (the junctions are unlinked, not followed).
+- A dependency that is *not* installed anywhere is left to `scoop install`, which
+  fetches it normally.
+
 ### 2.5 Cache layout
 
 ```
@@ -211,12 +253,13 @@ directories that exist without an index entry, so a lost index is not fatal.
 |---|---|
 | `--from <pkg>` | Package spec instead of the first positional argument. |
 | `--shortcut <n>` | Run the manifest shortcut named `<n>` (`.lnk` optional). |
-| `-i`, `--independent` | Do not install dependencies. |
+| `--deps <mode>` | Dependency handling: `real` (default: reuse what your Scoop has), `none` (private copy), `scoopx` (also reuse other scoopx cache roots). |
+| `-i`, `--independent` | Pass `--independent` to Scoop: no dependencies are installed at all. |
 | `-k`, `--no-cache` | Ignore the scoopx cache and the download cache. |
 | `-s`, `--skip-hash-check` | Skip hash validation (use with care). |
 | `-u`, `--no-update-scoop` | Do not self-update Scoop during install (default on). |
 | `-a`, `--arch <arch>` | Force `64bit`, `32bit` or `arm64`. |
-| `--isolated` | Do not reuse the real `apps`, `persist` or download cache. |
+| `--isolated` | Do not reuse the real `apps`, `persist` or download cache. Implies `--deps none` unless `--deps` is given. |
 | `--keep` | Keep the cache directory after the run (debugging). |
 | `-q`, `--silent` | Suppress progress output. |
 | `--verbose` | Print cache decisions and install steps. |

@@ -25,7 +25,7 @@ exit /b %errorlevel%
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.5.0'
+$VERSION = '1.6.0'
 
 # ============================================================================
 # Helper functions (defined first)
@@ -211,12 +211,17 @@ function Show-Help {
     Write-Host "  Bins are still preferred when the name matches a bin exactly."
     Write-Host ""
     Write-Host "Scoop Options:"
-    Write-Host "  -i, --independent      Don't install dependencies"
+    Write-Host "  --deps <mode>          Dependency handling: real (default), none, scoopx"
+    Write-Host "                           real   = reuse deps already installed in your Scoop"
+    Write-Host "                           scoopx = also reuse deps from other scoopx cache roots"
+    Write-Host "                           none   = install a private copy (default with --isolated)"
+    Write-Host "  -i, --independent      Don't let scoop install dependencies at all"
     Write-Host "  -k, --no-cache         Don't use download cache"
     Write-Host "  -s, --skip-hash-check  Skip hash validation"
     Write-Host "  -u, --no-update-scoop  Don't update Scoop before install"
     Write-Host "  -a, --arch <arch>      Use specified architecture"
     Write-Host "  --isolated             Don't reuse system scoop's apps/persist/cache"
+    Write-Host "                         (implies --deps none unless --deps is given)"
     Write-Host "  --silent               Suppress output"
     Write-Host "  --keep                 Keep cache dir after run"
     Write-Host "  --verbose              Verbose output"
@@ -312,6 +317,192 @@ function Test-PackageInstalled {
     $verDir = Get-ChildItem $PkgDir -Directory -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -ne 'current' } | Select-Object -First 1
     return [bool]$verDir
+}
+
+function Get-RealScoopRoot {
+    # Path of the user's real Scoop installation (the one with shims\scoop.cmd).
+    if ($env:SCOOP -and (Test-Path (Join-Path $env:SCOOP 'shims\scoop.cmd'))) { return $env:SCOOP }
+    $userScoop = Join-Path $env:USERPROFILE 'scoop'
+    if (Test-Path (Join-Path $userScoop 'shims\scoop.cmd')) { return $userScoop }
+    return $null
+}
+
+function Resolve-RealScoopApp {
+    # The real Scoop apps directory for a package, with the on-disk casing
+    # restored (apps\7zip vs apps\7Zip on a case-insensitive volume). Returns
+    # $null when the package is not installed in the real Scoop.
+    param(
+        [string]$Package,
+        [string]$ScoopRoot
+    )
+    if (-not $Package -or -not $ScoopRoot) { return $null }
+    $appsDir = Join-Path $ScoopRoot 'apps'
+    if (-not (Test-Path $appsDir)) { return $null }
+    $hit = Get-ChildItem $appsDir -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ieq $Package } | Select-Object -First 1
+    if (-not $hit) { return $null }
+    if (-not (Test-PackageInstalled -PkgDir $hit.FullName)) { return $null }
+    return $hit.FullName
+}
+
+function Get-ScoopDependencyNames {
+    # Resolve a package's dependency list (nested deps plus Scoop's install
+    # helpers) by asking Scoop itself, so the answer matches what
+    # `scoop install` would do. Returns plain package names, the package itself
+    # excluded. An empty list means "no dependencies" or "could not resolve".
+    param(
+        [string]$PkgSpec,
+        [string]$PackageName,
+        [string]$ScoopRoot,
+        [string]$RealRoot
+    )
+    $names = @()
+    $shell = Get-ShellExe
+    if (-not $shell) { return $names }
+
+    # Ask Scoop from a root where nothing is installed yet, so its answer
+    # includes the helpers and deps it would really install. (`scoop depends`
+    # run from the real root hides helpers that are already present.)
+    # Scoop warns about missing shims/buckets on stderr and this script runs with
+    # $ErrorActionPreference = 'Stop', so use a child process with redirected
+    # files instead of capturing a native command pipe.
+    $origScoop = $env:SCOOP
+    if ($ScoopRoot) {
+        $env:SCOOP = $ScoopRoot
+        foreach ($sub in @('apps', 'shims', 'buckets', 'persist', 'cache')) {
+            $d = Join-Path $ScoopRoot $sub
+            if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force -ErrorAction SilentlyContinue | Out-Null }
+        }
+        # A fresh root has no buckets: junction the real ones so manifests resolve.
+        $bucketsDir = Join-Path $ScoopRoot 'buckets'
+        $hasBucket = Get-ChildItem $bucketsDir -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $hasBucket -and $RealRoot) {
+            $realBuckets = Join-Path $RealRoot 'buckets'
+            if (Test-Path $realBuckets) {
+                Get-ChildItem $realBuckets -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                    $t = Join-Path $bucketsDir $_.Name
+                    if (-not (Test-Path $t)) {
+                        New-Item -ItemType Junction -Path $t -Target $_.FullName -Force -ErrorAction SilentlyContinue | Out-Null
+                    }
+                }
+            }
+        }
+    }
+
+    $tmp = Join-Path $env:TEMP "scoopx_dep_$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
+    $raw = @()
+    try {
+        $quoted = $PkgSpec -replace "'", "''"
+        $proc = Start-Process -FilePath $shell -ArgumentList @('-NoProfile', '-Command', "scoop depends '$quoted'") `
+            -NoNewWindow -Wait -RedirectStandardOutput $tmp -RedirectStandardError "$tmp.err" -PassThru
+        if (Test-Path $tmp) { $raw = @(Get-Content $tmp) }
+    } catch {
+        $raw = @()
+    } finally {
+        $env:SCOOP = $origScoop
+        Remove-Item $tmp, "$tmp.err" -Force -ErrorAction SilentlyContinue
+    }
+
+    foreach ($line in @($raw)) {
+        $text = [string]$line
+        # Scoop colourises the table; strip ANSI escapes before parsing.
+        $text = [regex]::Replace($text, ([string][char]27 + '\[[0-9;]*m'), '').Trim()
+        if (-not $text) { continue }
+        if ($text -match '^-+\s*-+$') { continue }
+        # Columns are 'Source Name': a bucket (or url) then the app name.
+        $m = [regex]::Match($text, '^(\S+)\s+(\S+)$')
+        if (-not $m.Success) { continue }
+        $source = $m.Groups[1].Value
+        $name = $m.Groups[2].Value
+        if ($source -eq 'Source' -and $name -eq 'Name') { continue }
+        $leaf = ($name -split '[\\/]')[-1]
+        if (-not $leaf) { continue }
+        if ($PackageName -and ($leaf -ieq $PackageName)) { continue }
+        if ($names -notcontains $leaf) { $names += $leaf }
+    }
+    return $names
+}
+
+function Find-InstalledDependency {
+    # Locate an already-installed copy of a dependency for --deps reuse.
+    # 'real'   : the user's real Scoop apps directory
+    # 'scoopx' : the real Scoop first, then any other scoopx cache root
+    # Returns the app directory or $null.
+    param(
+        [string]$Package,
+        [string]$Mode,
+        [string]$ScoopRoot,
+        [string]$CacheDir
+    )
+    if (-not $Package) { return $null }
+
+    $real = Resolve-RealScoopApp -Package $Package -ScoopRoot $ScoopRoot
+    if ($real) { return $real }
+    if ($Mode -ne 'scoopx') { return $null }
+
+    # Look for the package in the other scoopx cache roots.
+    $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
+    if (-not (Test-Path $cacheRoot)) { return $null }
+    foreach ($root in (Get-ChildItem $cacheRoot -Directory -ErrorAction SilentlyContinue)) {
+        if ($CacheDir -and ($root.FullName -ieq $CacheDir)) { continue }
+        $candidate = Join-Path (Join-Path $root.FullName 'apps') $Package
+        if (-not (Test-Path $candidate)) {
+            $hit = Get-ChildItem (Join-Path $root.FullName 'apps') -Directory -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -ieq $Package } | Select-Object -First 1
+            if (-not $hit) { continue }
+            $candidate = $hit.FullName
+        }
+        if (Test-PackageInstalled -PkgDir $candidate) { return $candidate }
+    }
+    return $null
+}
+
+function Add-ReusedDependencies {
+    # Pre-place the package's dependencies in <cache>\apps as junctions to an
+    # already-installed copy. Scoop treats a package that is present in its
+    # apps directory as installed, so it then skips those dependencies
+    # (prune_installed) instead of unpacking its own duplicate copy.
+    # The junctions stay in place afterwards: the app may need the dependency
+    # at run time (DLLs) and scoopx's env_add replay points at those paths.
+    # Returns the list of linked dependency names.
+    param(
+        [string]$CacheDir,
+        [string]$PkgSpec,
+        [string]$PackageName,
+        [string]$Mode,
+        [string]$ScoopRoot
+    )
+    $linked = @()
+    if ($Mode -eq 'none') { return $linked }
+
+    $appsDir = Join-Path $CacheDir 'apps'
+    $deps = Get-ScoopDependencyNames -PkgSpec $PkgSpec -PackageName $PackageName -ScoopRoot $CacheDir -RealRoot $ScoopRoot
+    if ($deps.Count -eq 0) {
+        if ($VERBOSE) { Write-Host "[verbose] $PackageName needs no dependencies" }
+        return $linked
+    }
+
+    foreach ($dep in $deps) {
+        $target = Find-InstalledDependency -Package $dep -Mode $Mode -ScoopRoot $ScoopRoot -CacheDir $CacheDir
+        if (-not $target) {
+            if ($VERBOSE) { Write-Host "[verbose] Dependency '$dep' is not installed anywhere; letting scoop install it" }
+            continue
+        }
+        $leaf = Split-Path -Leaf $target
+        $linkPath = Join-Path $appsDir $leaf
+        if (Test-Path $linkPath) {
+            $linked += $leaf
+            continue
+        }
+        try {
+            New-Item -ItemType Junction -Path $linkPath -Target $target -Force -ErrorAction Stop | Out-Null
+            $linked += $leaf
+            if ($VERBOSE) { Write-Host "[verbose] Reused dependency $leaf -> $target" }
+        } catch {
+            if ($VERBOSE) { Write-Host "[verbose] Could not link dependency $dep : $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
+    }
+    return $linked
 }
 
 function Get-PackageBinaryCandidates {
@@ -659,7 +850,7 @@ function Restore-ScoopAppsFolder {
     if (-not (Test-Path $folder)) { return }
     $item = Get-Item $folder -Force -ErrorAction SilentlyContinue
     if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        Remove-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+        Remove-Junction -Path $folder
     } elseif ($State.Backup) {
         # Backup exists but the junction was never made: move aside whatever is
         # there now (scoop may have recreated the folder) before restoring.
@@ -672,6 +863,22 @@ function Restore-ScoopAppsFolder {
     if ($State.Backup -and (Test-Path $State.Backup)) {
         Move-Item -LiteralPath $State.Backup -Destination $folder -Force -ErrorAction SilentlyContinue
         if ($VERBOSE) { Write-Host "[verbose] Restored '$folder'" }
+    }
+}
+
+function Remove-Junction {
+    # Delete a junction/symlink itself, never the directory it points at.
+    # `Remove-Item -Force` on a junction throws NullReferenceException in Windows
+    # PowerShell 5.1, and -Recurse would risk walking the target. The .NET call
+    # only unlinks the reparse point. Anything that is not a reparse point is
+    # left alone: callers only use this for junctions.
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    try { [IO.Directory]::Delete($Path) } catch {
+        if ($VERBOSE) { Write-Host "[verbose] Could not unlink $Path : $($_.Exception.Message)" -ForegroundColor Yellow }
     }
 }
 
@@ -910,7 +1117,7 @@ function Install-Package {
     # Always ensure apps dir exists as a plain directory (not junction)
     if (Test-Path $cacheApps) {
         if ((Get-Item $cacheApps).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            Remove-Item $cacheApps -Force -ErrorAction SilentlyContinue
+            Remove-Junction -Path $cacheApps
             New-Item -ItemType Directory -Path $cacheApps -Force -ErrorAction SilentlyContinue | Out-Null
             if ($VERBOSE) { Write-Host "[verbose] Removed apps junction" }
         }
@@ -920,22 +1127,16 @@ function Install-Package {
 
     if ($ISOLATED) {
         if ((Test-Path $cachePersist) -and ((Get-Item $cachePersist).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Remove-Item $cachePersist -Force -ErrorAction SilentlyContinue
+            Remove-Junction -Path $cachePersist
             New-Item -ItemType Directory -Path $cachePersist -Force -ErrorAction SilentlyContinue | Out-Null
             if ($VERBOSE) { Write-Host "[verbose] Removed persist junction (isolated)" }
         }
         if ((Test-Path $cacheDownloads) -and ((Get-Item $cacheDownloads).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Remove-Item $cacheDownloads -Force -ErrorAction SilentlyContinue
+            Remove-Junction -Path $cacheDownloads
             New-Item -ItemType Directory -Path $cacheDownloads -Force -ErrorAction SilentlyContinue | Out-Null
             if ($VERBOSE) { Write-Host "[verbose] Removed cache junction (isolated)" }
         }
     } else {
-        $realApps = Join-Path $scoopReal 'apps'
-        $cacheApps = Join-Path $cacheDir 'apps'
-        if ((Test-Path $realApps) -and (-not (Test-Path $cacheApps))) {
-            New-Item -ItemType Junction -Path $cacheApps -Target $realApps -Force -ErrorAction SilentlyContinue | Out-Null
-            if ($VERBOSE) { Write-Host "[verbose] Junctioned apps -> $realApps" }
-        }
         $realPersist = Join-Path $scoopReal 'persist'
         $cachePersist = Join-Path $cacheDir 'persist'
         if ((Test-Path $realPersist) -and (-not (Test-Path $cachePersist))) {
@@ -957,7 +1158,7 @@ function Install-Package {
             $curItem = Get-Item $current -Force -ErrorAction SilentlyContinue
             if ($curItem -and ($curItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 if (-not (Test-Path $current -ErrorAction SilentlyContinue)) {
-                    Remove-Item $current -Force -ErrorAction SilentlyContinue
+                    Remove-Junction -Path $current
                     $current = $null
                 }
             }
@@ -999,8 +1200,18 @@ function Install-Package {
 
         # Remove apps junction before scoop install so it installs locally
         if ((Test-Path $cacheApps) -and ((Get-Item $cacheApps).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Remove-Item $cacheApps -Force -ErrorAction SilentlyContinue
+            Remove-Junction -Path $cacheApps
             New-Item -ItemType Directory -Path $cacheApps -Force -ErrorAction SilentlyContinue | Out-Null
+        }
+
+        # Flatten dependencies: pre-place already-installed copies in apps\ as
+        # junctions, so `scoop install` sees them as installed and skips its own
+        # duplicate copies (see Add-ReusedDependencies).
+        if (-not $SCOOP_INDEP -and ($DEPS_MODE -ne 'none')) {
+            $reused = Add-ReusedDependencies -CacheDir $cacheDir -PkgSpec $PkgSpec -PackageName $parsed.Name -Mode $DEPS_MODE -ScoopRoot $scoopReal
+            if ($reused.Count -gt 0 -and -not $SILENT) {
+                Write-Host "`r[scoopx] Reusing $($reused.Count) installed dependenc$(if ($reused.Count -eq 1) {'y'} else {'ies'}): $($reused -join ', ')              "
+            }
         }
         # Check if package already installed in real scoop — copy instead of re-downloading
         $realPkgDir = Join-Path (Join-Path $scoopReal 'apps') $parsed.Name
@@ -2194,8 +2405,8 @@ function Verify-Cache {
                 if (Test-Path $subPath) {
                     $item = Get-Item $subPath -Force
                     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                        $target = $item.Target
-                        if (-not $target -or -not (Test-Path $target)) {
+                        $target = @($item.Target)[0]
+                        if (-not $target -or -not (Test-Path -LiteralPath $target)) {
                             $issues += "$sub junction broken -> $target"
                         }
                     }
@@ -2232,14 +2443,26 @@ function Verify-Cache {
                 if (Test-Path $current) {
                     $item = Get-Item $current -Force
                     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                        $target = $item.Target
-                        if (-not $target -or -not (Test-Path $target)) {
+                        $target = @($item.Target)[0]
+                        if (-not $target -or -not (Test-Path -LiteralPath $target)) {
                             $issues += "current junction broken -> $target"
                         }
                     }
                 } else {
                     $verDir = Get-ChildItem $pkgDir -Directory | Where-Object { $_.Name -ne 'current' } | Select-Object -First 1
                     if ($verDir) { $issues += "current link missing" }
+                }
+            }
+
+            # Reused dependencies live in apps\ as junctions into the real
+            # Scoop (--deps real/scoopx). If that package is later uninstalled
+            # or upgraded away the junction dangles and the app breaks.
+            foreach ($dep in (Get-ChildItem (Join-Path $cp 'apps') -Directory -Force -ErrorAction SilentlyContinue)) {
+                if ($dep.Name -ieq $pkg) { continue }
+                if (-not ($dep.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                $depTarget = @($dep.Target)[0]
+                if ($depTarget -and -not (Test-Path -LiteralPath $depTarget)) {
+                    $issues += "reused dependency '$($dep.Name)' dangles -> $depTarget"
                 }
             }
 
@@ -2370,6 +2593,7 @@ function Invoke-Cache {
 # Parse arguments
 $SILENT = $false; $NO_CLEANUP = $false; $NO_CACHE = $false
 $VERBOSE = $false; $ISOLATED = $false; $CACHE_FIX = $false; $JSON_OUT = $false
+$DEPS_MODE = 'real'; $DEPS_EXPLICIT = $false
 $script:SCOOP_FROM = $null; $SCOOP_INDEP = $false; $SCOOP_SKIP_HASH = $false
 $SCOOP_NO_UPDATE = $true; $SCOOP_ARCH = $null
 $PACKAGE = $null; $BIN = $null; $BIN_ARGS = @(); $SHORTCUT = $null
@@ -2410,6 +2634,22 @@ while ($i -lt $allArgs.Count) {
     if ($arg -eq '--no-cache' -or $arg -eq '-k') { $NO_CACHE = $true; $i++; continue }
     if ($arg -eq '--verbose') { $VERBOSE = $true; $i++; continue }
     if ($arg -eq '--isolated') { $ISOLATED = $true; $i++; continue }
+    if ($arg -eq '--deps') {
+        $i++
+        if ($i -lt $allArgs.Count -and ($allArgs[$i] -in @('real', 'none', 'scoopx'))) {
+            $DEPS_MODE = $allArgs[$i]; $DEPS_EXPLICIT = $true; $i++
+        } elseif ($i -lt $allArgs.Count) {
+            Write-Host "ERROR: --deps expects 'real', 'none' or 'scoopx' (got '$($allArgs[$i])')"; exit 1
+        } else {
+            Write-Host "ERROR: --deps needs a value: real, none or scoopx"; exit 1
+        }
+        continue
+    }
+    if ($arg -like '--deps=*') {
+        $val = $arg.Substring(7)
+        if ($val -in @('real', 'none', 'scoopx')) { $DEPS_MODE = $val; $DEPS_EXPLICIT = $true; $i++; continue }
+        Write-Host "ERROR: --deps expects 'real', 'none' or 'scoopx' (got '$val')"; exit 1
+    }
     if ($arg -eq '--fix') { $CACHE_FIX = $true; $i++; continue }
     if ($arg -eq '--json') { $JSON_OUT = $true; $i++; continue }
     if ($arg -eq '--system') { $SYSTEM_LINKS = $true; $i++; continue }
@@ -2439,6 +2679,11 @@ while ($i -lt $allArgs.Count) {
 if ($VERBOSE) { Write-Host "[verbose] BIN='$BIN'" -ForegroundColor Yellow }
 if ($VERBOSE) { Write-Host "[verbose] BIN_ARGS count: $($BIN_ARGS.Count)" -ForegroundColor Yellow }
 if ($VERBOSE) { Write-Host "[verbose] BIN_ARGS: $($BIN_ARGS -join '|')" -ForegroundColor Yellow }
+
+# --isolated means "nothing from the real installation": it implies --deps none
+# unless the caller asked for a specific dependency mode.
+if ($ISOLATED -and -not $DEPS_EXPLICIT) { $DEPS_MODE = 'none' }
+if ($VERBOSE) { Write-Host "[verbose] deps mode: $DEPS_MODE" -ForegroundColor Yellow }
 
 # Dispatch
 if (-not $SUBCOMMAND -and -not $BIN -and -not $script:SCOOP_FROM) { Show-Help; exit 0 }
