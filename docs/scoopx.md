@@ -57,9 +57,10 @@ the script can still resolve its own location.
 
 ### 2.2 One run, step by step
 
-1. **Parse arguments.** Subcommands (`shortcut`, `listbin`, `hasbin`, `cache`,
-   `cached`, `help`), options (`--from`, `--isolated`, `--no-cache`, `--keep`,
-   `--silent`, `--verbose`, `--arch`, …), then the binary and its arguments.
+1. **Parse arguments.** Subcommands (`shortcut`, `binpath`, `links`, `listbin`,
+   `hasbin`, `cache`, `cached`, `help`), options (`--from`, `--shortcut`,
+   `--isolated`, `--no-cache`, `--keep`, `--silent`, `--verbose`, `--arch`, …),
+   then the binary (or shortcut) and its arguments.
 2. **Normalize the package spec.** `7zip`, `gh@2.7.0`, `main/aria2`,
    `https://…/app.json`, `C:\…\app.json` are all reduced to
    `{ name, version, url, path }`.
@@ -90,13 +91,22 @@ the script can still resolve its own location.
 - `scoopx <bin>` first checks `PATH`. If found, the system binary runs and scoopx
   exits immediately (this is what makes `scoopx git status` cheap).
 - Otherwise `<bin>` is treated as a package name. After installation scoopx
-  matches the name against the manifest `bin` entries (label, file name, with or
-  without `.exe`), then against the generated shims, then searches `current\`.
+  resolves it with `Resolve-BinEntry`: the manifest `bin` entries (label, path,
+  file name with or without `.exe`), then the generated shims, then a file-name
+  search under `current\`.
+- If no bin matches, the name is matched against the manifest `shortcuts` (exact
+  label, exact exe, optional `.lnk`); a loose substring match is accepted as a
+  last resort before the picker.
 - If nothing matches, scoopx asks the manifest for its runnable entries:
   - **exactly one bin** (e.g. `aria2` → `aria2c.exe`) is run directly — no
     prompt;
   - a package with no bins but a single shortcut is treated the same way;
   - ambiguous packages (`7zip`, `sysinternals`, …) show an interactive list.
+- `scoopx binpath <pkg> [bin]` reuses the same resolver and prints the absolute
+  path instead of running anything, which is what shortcuts and scripts should
+  point at.
+- `scoopx links` audits the `.lnk` files stored under
+  `%LOCALAPPDATA%\scoopx\shortcuts` (see 2.4a).
 
 ### 2.4 Isolation of side effects
 
@@ -129,6 +139,29 @@ install and compares afterwards:
 Both layers run inside `finally` blocks, so a failed or cancelled install cannot
 leave shortcuts or env changes behind either.
 
+### 2.4a Shortcut store and link auditing
+
+Shortcuts a temporary install wanted to create never stay in the real Start
+Menu; the 426836e rollback moves them into `%LOCALAPPDATA%\scoopx\shortcuts`,
+which keeps their original layout (`Programs\Scoop Apps\7-Zip\...`,
+`Desktop\...`). Because those `.lnk` files hold an absolute path into
+`cache\<hash>\`, they can still go stale:
+
+| Problem | Cause | `links` status |
+|---|---|---|
+| Target file deleted | the cache root was purged | `dead` |
+| Target points at another package's root | the install landed in a root owned by a different package (e.g. 7zip inside the `QREncode` root) | `drift` |
+| Target gone, but the same file exists elsewhere in the package's own root | cache root was renamed after the hash was resolved | `relocate` |
+| Link still visible in the user's Start Menu/Desktop | created before the rollback existed | `stray` |
+
+`scoopx links` resolves the canonical root for each package (`<hash>` of
+`package//<arch>`, falling back to the newest index entry) and compares it with
+the root the link actually uses. `links fix` rewrites `TargetPath` to the
+canonical root, keeps the working directory at the same depth below
+`apps\<pkg>`, leaves an explicit `IconLocation` untouched (`,0` follows the
+new target automatically), and moves `stray` links into the store. Every
+change is appended to `%LOCALAPPDATA%\scoopx\links-fix.tsv` so it can be undone.
+
 ### 2.5 Cache layout
 
 ```
@@ -159,7 +192,11 @@ directories that exist without an index entry, so a lost index is not fatal.
 |---|---|
 | `scoopx <bin> [args...]` | Run a `PATH` binary, or install the package of that name and run its bin. |
 | `scoopx --from <pkg> <bin> [args...]` | Install `<pkg>` temporarily and run `<bin>`. |
-| `scoopx shortcut <pkg>` | List the manifest's shortcuts and run the chosen one. |
+| `scoopx --from <pkg> <shortcut>[.lnk]` | Install `<pkg>` temporarily and run that manifest shortcut. |
+| `scoopx --shortcut <name>` | Force shortcut resolution (instead of a bin) for the `--from` name. |
+| `scoopx shortcut <pkg> [sc[.lnk]]` | List the manifest's shortcuts and run the chosen one, or run the named one directly. |
+| `scoopx binpath <pkg> [bin] [--json]` | Print the absolute path of a bin (installs into the cache, executes nothing). |
+| `scoopx links [check\|fix] [--dry-run] [--json] [--system]` | Audit the `.lnk` files scoopx owns; `fix` rewrites dead/drifting targets and moves stray links out of the real menus. |
 | `scoopx listbin <pkg>` | Print `bin` entries from the manifest (no install). |
 | `scoopx hasbin [--from <pkg>] [bin]` | Test whether a binary/package exists; exit code only. |
 | `scoopx cached [filter] [--json]` | List cached applications (alias: `cache list`). |
@@ -173,6 +210,7 @@ directories that exist without an index entry, so a lost index is not fatal.
 | Option | Meaning |
 |---|---|
 | `--from <pkg>` | Package spec instead of the first positional argument. |
+| `--shortcut <n>` | Run the manifest shortcut named `<n>` (`.lnk` optional). |
 | `-i`, `--independent` | Do not install dependencies. |
 | `-k`, `--no-cache` | Ignore the scoopx cache and the download cache. |
 | `-s`, `--skip-hash-check` | Skip hash validation (use with care). |
@@ -182,8 +220,10 @@ directories that exist without an index entry, so a lost index is not fatal.
 | `--keep` | Keep the cache directory after the run (debugging). |
 | `-q`, `--silent` | Suppress progress output. |
 | `--verbose` | Print cache decisions and install steps. |
-| `--json` | Machine-readable output for `cached` / `cache list`. |
-| `--fix` | With `cache verify`: delete broken entries. |
+| `--json` | Machine-readable output for `cached` / `cache list` / `binpath` / `links check`. |
+| `--fix` | With `cache verify`: delete broken entries; with `links`: rewrite/relocate broken links. |
+| `--dry-run` | With `links fix`: show the plan without changing anything. |
+| `--system` | With `links`: include the real Start Menu and Desktop in the scan. |
 | `-h`, `--help` | Help. |
 
 ### 3.3 Package specs
@@ -197,7 +237,15 @@ directories that exist without an index entry, so a lost index is not fatal.
 | `C:\path\to\app.json` | Local manifest. |
 | `aria2@latest` | Latest, resolved to the manifest version. |
 
-### 3.4 Examples
+### 3.4 Shortcut names
+
+A shortcut name is matched against the manifest `shortcuts` entries: exact
+label (`7-Zip File Manager`), exact exe (`7zFM` / `7zFM.exe`), or a
+case-insensitive substring of either. A trailing `.lnk` is ignored, so
+`--from 7zip '7-Zip File Manager.lnk'` and `--from 7zip '7-Zip File Manager'`
+are equivalent. Bins win when a name matches a bin exactly.
+
+### 3.5 Examples
 
 ```powershell
 # One-off CLI tools
@@ -210,7 +258,18 @@ scoopx --from gh@2.7.0 gh auth status
 
 # GUI entry points
 scoopx shortcut 7zip
+scoopx shortcut 7zip '7-Zip File Manager.lnk'
+scoopx --from 7zip '7-Zip File Manager'     # same shortcut, no picker
 scoopx listbin 7zip
+
+# Paths for scripts and shortcuts (package is cached, nothing is executed)
+$sevenZip = scoopx binpath 7zip 7zFM -q
+scoopx binpath aria2 --json             # single-bin package: no name needed
+
+# Audit the .lnk files scoopx owns (--system also scans the real menus)
+scoopx links
+scoopx links fix --dry-run
+scoopx links fix --system
 
 # Scripting
 if (scoopx hasbin --from 7zip 7zfm -q) { '7zfm available' }
@@ -222,12 +281,12 @@ scoopx cache verify --fix
 scoopx cache purge 7zip
 ```
 
-### 3.5 Exit codes
+### 3.6 Exit codes
 
 | Code | Meaning |
 |---|---|
-| `0` | Success; for `hasbin`: found. |
-| `1` | Failure; for `hasbin`: not found/missing package. |
+| `0` | Success; for `hasbin`: found; for `binpath`: path printed; for `links check`: nothing wrong. |
+| `1` | Failure; for `hasbin`: not found/missing package; for `binpath`: package/bin not found; for `links`: links need attention or could not be fixed. |
 | other | The exit code of the binary that was run. |
 
 ---

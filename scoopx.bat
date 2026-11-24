@@ -25,7 +25,7 @@ exit /b %errorlevel%
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.4.0'
+$VERSION = '1.5.0'
 
 # ============================================================================
 # Helper functions (defined first)
@@ -51,6 +51,7 @@ function Show-Help {
         switch ($Command) {
             'install' {
                 Write-Host "Usage: scoopx [--from] <package> <binary> [args...]"
+                Write-Host "       scoopx --from <package> <shortcut>[.lnk] [args...] [--shortcut]"
                 Write-Host "       scoopx <binary> [args...]"
                 Write-Host ""
                 Write-Host "Installs a package in an isolated environment, runs the specified"
@@ -58,6 +59,8 @@ function Show-Help {
                 Write-Host ""
                 Write-Host "Options:"
                 Write-Host "  --from          Package spec (name, url, path, with optional @version)"
+                Write-Host "  --shortcut <n>  Run the package shortcut named <n> (the .lnk extension"
+                Write-Host "                  is optional) instead of a binary"
                 Write-Host "  --isolated      Don't reuse system scoop's apps/persist/cache"
                 Write-Host "  --silent        Suppress output"
                 Write-Host "  --keep          Keep cache dir after run"
@@ -65,6 +68,62 @@ function Show-Help {
                 Write-Host "  --verbose       Verbose output"
                 Write-Host ""
                 Write-Host "When the package exposes exactly one bin it is run without asking."
+                Write-Host "A name that matches a manifest shortcut is run as that shortcut"
+                Write-Host "(the .lnk extension is optional), e.g. 'scoopx --from 7zip 7zfm'."
+            }
+            'shortcut' {
+                Write-Host "Usage: scoopx shortcut <package> [shortcut[.lnk]] [args...]"
+                Write-Host ""
+                Write-Host "Lists the package's shortcuts and runs the chosen one. When a"
+                Write-Host "shortcut name is given, it is run directly (the .lnk extension is"
+                Write-Host "optional); a package with a single shortcut runs it without asking."
+                Write-Host ""
+                Write-Host "Matching: exact label (e.g. '7-Zip File Manager'), exact exe"
+                Write-Host "('7zFM' / '7zFM.exe'), or a case-insensitive substring of either."
+            }
+            'binpath' {
+                Write-Host "Usage: scoopx binpath <package> [bin] [--json]"
+                Write-Host "       scoopx binpath --from <package> [bin] [--json]"
+                Write-Host ""
+                Write-Host "Prints the absolute path of a bin inside a package, installing it"
+                Write-Host "into the cache first (cached runs are reused, nothing is executed)."
+                Write-Host "That makes it usable from scripts and from a Start Menu or Desktop"
+                Write-Host "shortcut that needs a real path:"
+                Write-Host ""
+                Write-Host "  `$scoopxBin = scoopx binpath 7zip 7zfm"
+                Write-Host ""
+                Write-Host "Matching: the manifest bin label, its exe path, or the file name with"
+                Write-Host "or without '.exe'. Omit <bin> when the package ships exactly one."
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --json      Print package/bin/path/args/cached as JSON"
+                Write-Host ""
+                Write-Host "Exit codes: 0 = printed a path, 1 = package/bin not found."
+            }
+            'links' {
+                Write-Host "Usage: scoopx links [check|fix] [--dry-run] [--json] [--system]"
+                Write-Host ""
+                Write-Host "Audits the shortcuts scoopx owns and reports ones that are dead or"
+                Write-Host "that point into another package's cache root."
+                Write-Host ""
+                Write-Host "  check       Report and exit 1 when something needs attention (default)"
+                Write-Host "  fix         Rewrite the target to the package's own cache root; move"
+                Write-Host "              links still living in the real Start Menu/Desktop into"
+                Write-Host "              the scoopx store at %LOCALAPPDATA%\scoopx\shortcuts"
+                Write-Host ""
+                Write-Host "Statuses:"
+                Write-Host "  ok          target exists and lives in the package's own cache root"
+                Write-Host "  drift       target works but sits in another package's cache root"
+                Write-Host "  relocate    target is gone, the same file was found elsewhere"
+                Write-Host "  stray       link is visible in the real Start Menu/Desktop"
+                Write-Host "  dead        target is gone and nothing can be relocated"
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --dry-run   With fix: show what would change, modify nothing"
+                Write-Host "  --json      Machine-readable output (check)"
+                Write-Host "  --system    Also scan the real Start Menu and Desktop"
+                Write-Host ""
+                Write-Host "Every fix is appended to %LOCALAPPDATA%\scoopx\links-fix.tsv."
             }
             'cache' {
                 Write-Host "Usage: scoopx cache [info|list|purge|verify] [package]"
@@ -110,8 +169,10 @@ function Show-Help {
     }
 
     Write-Host "Usage: scoopx <binary> [args...]"
-    Write-Host "       scoopx --from <package> <binary> [args...]"
-    Write-Host "       scoopx shortcut <package>"
+    Write-Host "       scoopx --from <package> <binary|shortcut>[.lnk] [args...]"
+    Write-Host "       scoopx shortcut <package> [shortcut[.lnk]] [args...]"
+    Write-Host "       scoopx binpath <package> [bin] [--json]"
+    Write-Host "       scoopx links [check|fix] [--dry-run] [--json] [--system]"
     Write-Host "       scoopx listbin <package>"
     Write-Host "       scoopx hasbin [--from <package>] [binary]"
     Write-Host "       scoopx cached [package]"
@@ -120,7 +181,11 @@ function Show-Help {
     Write-Host "Commands:"
     Write-Host "  <bin> [args...]               Run bin (system or package)"
     Write-Host "  --from <pkg> <bin> [args...]  Install and run from package"
-    Write-Host "  shortcut <pkg>                  List shortcuts for selection"
+    Write-Host "  --from <pkg> <sc>[.lnk]       Install and run a shortcut (see below)"
+    Write-Host "  --shortcut <sc>[.lnk]         Force shortcut resolution"
+    Write-Host "  shortcut <pkg> [sc[.lnk]]      List shortcuts / run the named one"
+    Write-Host "  binpath <pkg> [bin] [--json]   Print the absolute path of a bin"
+    Write-Host "  links [check|fix]             Audit/fix scoopx shortcut links"
     Write-Host "  listbin <pkg>                  List bin entries from manifest"
     Write-Host "  hasbin [--from <pkg>] <bin>    Check if binary exists (exit code only)"
     Write-Host "  cached [pkg]                  List cached packages"
@@ -136,6 +201,14 @@ function Show-Help {
     Write-Host "  <package@latest>             Latest version (same as no version)"
     Write-Host "  <url>                        Manifest URL"
     Write-Host "  <path\to\app.json>           Local manifest"
+    Write-Host ""
+    Write-Host "Shortcuts (--from):"
+    Write-Host "  <name> matches a manifest shortcut label ('7-Zip File Manager'),"
+    Write-Host "  its exe ('7zFM' or '7zFM.exe'), or a substring of either. A trailing"
+    Write-Host "  '.lnk' is ignored, so both of these run the same shortcut:"
+    Write-Host "    scoopx --from 7zip '7-Zip File Manager'"
+    Write-Host "    scoopx --from 7zip '7-Zip File Manager.lnk'"
+    Write-Host "  Bins are still preferred when the name matches a bin exactly."
     Write-Host ""
     Write-Host "Scoop Options:"
     Write-Host "  -i, --independent      Don't install dependencies"
@@ -339,6 +412,46 @@ function Get-PackageItems {
     return $items
 }
 
+function Find-ShortcutItem {
+    # Match a shortcut entry from a package manifest. <Shortcut> is the label
+    # ('7-Zip File Manager'), the exe ('7zFM.exe'/ '7zFM') or a case-insensitive
+    # substring of either; an optional trailing '.lnk' is ignored. Returns $null
+    # when the package ships no such shortcut or the name is ambiguous.
+    param(
+        $Items,
+        [string]$Shortcut,
+        [switch]$ExactOnly
+    )
+    if (-not $Items -or -not $Shortcut) { return $null }
+    $shortcuts = @($Items | Where-Object { $_.Type -eq 'shortcut' })
+    if ($shortcuts.Count -eq 0) { return $null }
+
+    $want = $Shortcut.Trim()
+    if ($want.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) {
+        $want = $want.Substring(0, $want.Length - 4).Trim()
+    }
+    if (-not $want) { return $null }
+
+    # Exact label (shortcuts can be nested: '7-Zip\7-Zip File Manager'), then
+    # exact exe name with or without extension, then a substring match.
+    $exact = @($shortcuts | Where-Object {
+        $_.Label -ieq $want -or
+        ($_.Label -and ([IO.Path]::GetFileName($_.Label) -ieq $want)) -or
+        $_.Exe -ieq $want -or
+        [IO.Path]::GetFileNameWithoutExtension($_.Exe) -ieq $want
+    })
+    if ($exact.Count -eq 1) { return $exact[0] }
+    if ($exact.Count -gt 1) { return $null }
+    if ($ExactOnly) { return $null }
+
+    $fuzzy = @($shortcuts | Where-Object {
+        ($_.Label -and $_.Label -like "*$want*") -or
+        ($_.Exe -and [IO.Path]::GetFileNameWithoutExtension($_.Exe) -like "*$want*")
+    })
+    if ($fuzzy.Count -ge 1) { return $fuzzy[0] }
+    return $null
+}
+
 function Select-SoleEntry {
     # A package with exactly one bin is unambiguous: run it without asking.
     # With no bins at all, a single shortcut is equally unambiguous.
@@ -347,6 +460,69 @@ function Select-SoleEntry {
     $bins = @($Items | Where-Object { $_.Type -eq 'bin' })
     if ($bins.Count -eq 1) { return $bins[0] }
     if ($bins.Count -eq 0 -and @($Items).Count -eq 1) { return @($Items)[0] }
+    return $null
+}
+
+function Find-ManifestBin {
+    # Match a manifest bin entry by shim label, exe path, file name or file stem
+    # (an optional '.exe' on the requested name is ignored). Returns $null when
+    # the package ships no such bin.
+    param(
+        $Manifest,
+        [string]$BinName
+    )
+    if (-not $Manifest -or -not $BinName) { return $null }
+    $stem = $BinName
+    if ($stem.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+        $stem = $stem.Substring(0, $stem.Length - 4)
+    }
+    foreach ($binDef in (Get-ManifestBins -Manifest $Manifest)) {
+        $bName = $binDef.Exe
+        $bLabel = $binDef.Label
+        $bFile = [IO.Path]::GetFileNameWithoutExtension($bName)
+        if ($bLabel -ieq $BinName -or $bName -ieq $BinName -or $bFile -ieq $BinName -or
+            $bLabel -ieq $stem -or $bName -ieq "$stem.exe" -or $bFile -ieq $stem) {
+            return $binDef
+        }
+    }
+    return $null
+}
+
+function Resolve-BinEntry {
+    # Resolve a bin name inside an installed package the same way scoop does:
+    # manifest bin definition first (path under current\ or its shim), then
+    # scoop's shims, then a file-name search under current\.
+    param(
+        [string]$CacheDir,
+        [string]$PkgName,
+        [string]$BinName,
+        $Manifest
+    )
+    $appDir = Join-Path (Join-Path $CacheDir 'apps') $PkgName
+    $manifest = if ($Manifest) { $Manifest } else { Get-PackageManifest -PkgName $PkgName -CacheDir $CacheDir }
+
+    $binDef = Find-ManifestBin -Manifest $manifest -BinName $BinName
+    if ($binDef) {
+        $src = Resolve-PackageBinary -AppDir $appDir -CacheDir $CacheDir -ExePath $binDef.Exe -Label $binDef.Label
+        if ($src) {
+            return [PSCustomObject]@{ Path = $src; Args = @($binDef.Args); Label = $binDef.Label; Kind = 'bin' }
+        }
+    }
+
+    foreach ($ext in @('.cmd', '.exe', '.ps1')) {
+        $p = Join-Path $CacheDir "shims\$BinName$ext"
+        if (Test-Path $p) {
+            return [PSCustomObject]@{ Path = $p; Args = @(); Label = $BinName; Kind = 'shim' }
+        }
+    }
+
+    foreach ($dir in (@($null) + (Get-ChildItem (Join-Path $CacheDir 'apps') -Directory -ErrorAction SilentlyContinue))) {
+        $current = if ($dir) { Join-Path $dir.FullName 'current' } else { Join-Path $appDir 'current' }
+        $exe = Join-Path $current "$BinName.exe"
+        if (Test-Path $exe) {
+            return [PSCustomObject]@{ Path = $exe; Args = @(); Label = $BinName; Kind = 'file' }
+        }
+    }
     return $null
 }
 
@@ -1080,6 +1256,7 @@ function Run-WithEnv {
 
 function Invoke-Default {
     if ($script:SCOOP_FROM) {
+        if ($SHORTCUT) { Invoke-Shortcut; return }
         Invoke-InstallRun
         return
     }
@@ -1115,42 +1292,52 @@ function Invoke-Default {
     $cacheDir = Install-Package -PkgSpec $pkg -PkgName $binName
     if (-not $cacheDir) { exit 1 }
 
-    # Try to find and run the binary from the package
-    $binPath = $null
-    foreach ($ext in @('.cmd', '.exe', '.ps1')) {
-        $p = Join-Path $cacheDir "shims\$binToRun$ext"
-        if (Test-Path $p) { $binPath = $p; break }
-    }
-    if (-not $binPath) {
-        Get-ChildItem (Join-Path $cacheDir 'apps') -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            $current = Join-Path $_.FullName 'current'
-            if (Test-Path (Join-Path $current "$binToRun.exe")) { $binPath = Join-Path $current "$binToRun.exe" }
-        }
-    }
+    # Resolve the binary the same way --from does (manifest bin, shims, apps).
+    $manifest = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
+    $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
+    $resolved = Resolve-BinEntry -CacheDir $cacheDir -PkgName $pkgName -BinName $binToRun -Manifest $manifest
 
-    if ($binPath) {
+    if ($resolved) {
+        $binPath = $resolved.Path
+        $allArgs = @($resolved.Args) + $BIN_ARGS
         if ($VERBOSE) { Write-Host "[verbose] Binary: $binPath" -ForegroundColor Yellow }
         if ($VERBOSE) { Write-Host "[verbose] BIN_ARGS count: $($BIN_ARGS.Count)" -ForegroundColor Yellow }
         if ($VERBOSE) { Write-Host "[verbose] BIN_ARGS values: $($BIN_ARGS -join '|')" -ForegroundColor Yellow }
         if (-not $SILENT) { Write-Host "`r[scoopx] Running $binToRun...                                                   " }
         if ($VERBOSE) { Write-Host "[verbose] Calling Run-WithEnv with scriptblock" -ForegroundColor Yellow }
-        Run-WithEnv -CacheDir $cacheDir -ScriptBlock { & $binPath @BIN_ARGS }
+        Run-WithEnv -CacheDir $cacheDir -ScriptBlock { & $binPath @allArgs }
         if ($VERBOSE) { Write-Host "[verbose] Exit code: $LASTEXITCODE" -ForegroundColor Yellow }
         exit $LASTEXITCODE
     }
 
-    # No binary matched the given name. When the package exposes exactly one
-    # runnable entry (e.g. 'aria2' ships only aria2c.exe) just run it instead
-    # of prompting; only ambiguous packages fall back to interactive selection.
-    $pkgName = (Get-PackageSpec -Spec $pkg).Name
-    $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
-    $manifest = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
+    # No such bin: the name may be a shortcut the package installs (an exact
+    # label/exe match with an optional '.lnk' extension), e.g.
+    # `scoopx '7-Zip File Manager.lnk'`.
     $items = @(Get-PackageItems -Manifest $manifest -AppDir $appDir)
+    $scItem = Find-ShortcutItem -Items $items -Shortcut $binToRun -ExactOnly
+    if ($scItem) {
+        if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($scItem.Label)...                                                   " }
+        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
+        exit $rc
+    }
+
+    # When the package exposes exactly one runnable entry (e.g. 'aria2' ships
+    # only aria2c.exe) just run it instead of prompting; only ambiguous
+    # packages fall back to interactive selection.
     $sole = Select-SoleEntry -Items $items
     if ($sole) {
         if ($VERBOSE) { Write-Host "[verbose] Only one runnable entry ('$($sole.Label)'), running it directly" -ForegroundColor Yellow }
         if (-not $SILENT) { Write-Host "`r[scoopx] Running $($sole.Label)...                                                   " }
         $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
+        exit $rc
+    }
+
+    # Still nothing exact: accept a loose shortcut match (substring of the
+    # label or exe) rather than asking.
+    $scItem = Find-ShortcutItem -Items $items -Shortcut $binToRun
+    if ($scItem) {
+        if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($scItem.Label)...                                                   " }
+        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
         exit $rc
     }
 
@@ -1217,50 +1404,35 @@ function Invoke-InstallRun {
 
     # Read manifest to resolve the binary properly
     $m = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
+    $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
 
-    $binPath = $null
-    $binArgs = @()
+    $resolved = Resolve-BinEntry -CacheDir $cacheDir -PkgName $pkgName -BinName $binName -Manifest $m
+    $binPath = if ($resolved) { $resolved.Path } else { $null }
+    $binArgs = if ($resolved) { @($resolved.Args) } else { @() }
 
-    if ($m) {
-        $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
-        foreach ($binDef in (Get-ManifestBins -Manifest $m)) {
-            $bName = $binDef.Exe
-            $bLabel = $binDef.Label
-            $bFile = [IO.Path]::GetFileNameWithoutExtension($bName)
-            if ($bLabel -ieq $binName -or $bName -ieq $binName -or $bFile -ieq $binName -or $bLabel -ieq "$binName.exe" -or $bName -ieq "$binName.exe" -or $bFile -ieq "$binName.exe") {
-                $src = Resolve-PackageBinary -AppDir $appDir -CacheDir $cacheDir -ExePath $bName -Label $bLabel
-                if ($src) {
-                    $binPath = $src
-                    $binArgs = $binDef.Args
-                    break
-                }
-            }
-        }
-    }
-
-    # Fallback: search shims and apps directly by name
-    if (-not $binPath) {
-        foreach ($ext in @('.cmd', '.exe', '.ps1')) {
-            $p = Join-Path $cacheDir "shims\$binName$ext"
-            if (Test-Path $p) { $binPath = $p; break }
-        }
-    }
-    if (-not $binPath) {
-        Get-ChildItem (Join-Path $cacheDir 'apps') -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            $current = Join-Path $_.FullName 'current'
-            if (Test-Path (Join-Path $current "$binName.exe")) { $binPath = Join-Path $current "$binName.exe" }
-        }
-    }
     # Still not found: a package with exactly one runnable entry runs it
     # directly, otherwise fall back to interactive selection.
     if (-not $binPath) {
-        $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
         $manifest = if ($m) { $m } else { Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir }
         $items = @(Get-PackageItems -Manifest $manifest -AppDir $appDir)
+        # The name may be a shortcut the package installs (an exact label/exe
+        # match, optional '.lnk'), tried before a loose bin lookup.
+        $scItem = Find-ShortcutItem -Items $items -Shortcut $binName -ExactOnly
+        if ($scItem) {
+            if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($scItem.Label)...                                                   " }
+            $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
+            exit $rc
+        }
         $sole = Select-SoleEntry -Items $items
         if ($sole) {
             if (-not $SILENT) { Write-Host "`r[scoopx] Running $($sole.Label)...                                                   " }
             $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
+            exit $rc
+        }
+        $scItem = Find-ShortcutItem -Items $items -Shortcut $binName
+        if ($scItem) {
+            if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($scItem.Label)...                                                   " }
+            $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
             exit $rc
         }
         Invoke-InstallList -PkgName $pkgName
@@ -1283,13 +1455,47 @@ function Invoke-Shortcut {
     $parsed = Get-PackageSpec -Spec $pkg
     $pkgName = $parsed.Name
 
+    # `scoopx shortcut <pkg> <shortcut>` / `scoopx --from <pkg> <shortcut>`:
+    # run a named shortcut instead of prompting. For the plain `shortcut`
+    # subcommand the package is in $BIN and the shortcut name in $SHORTCUT.
+    $wantShortcut = $SHORTCUT
+
     $cacheDir = Install-Package -PkgSpec $pkg -PkgName $pkgName
     if (-not $cacheDir) { exit 1 }
 
     $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
     $m = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
-    $items = @(Get-PackageItems -Manifest $m -AppDir $appDir | Where-Object { $_.Type -eq 'shortcut' })
-    if ($items.Count -eq 0) { Write-Host "No shortcuts found for '$pkg'."; exit 1 }
+    $allItems = @(Get-PackageItems -Manifest $m -AppDir $appDir)
+    $items = @($allItems | Where-Object { $_.Type -eq 'shortcut' })
+    if ($items.Count -eq 0) {
+        Write-Host "No shortcuts found for '$pkg'. Use 'scoopx listbin $pkgName' to see its binaries."
+        exit 1
+    }
+
+    if ($wantShortcut) {
+        $selected = Find-ShortcutItem -Items $items -Shortcut $wantShortcut
+        if ($selected) {
+            if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($selected.Label)...                                                   " }
+            $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected -ExtraArgs $BIN_ARGS
+            exit $rc
+        }
+        # `--from <pkg> <bin>` may name a bin rather than a shortcut; when it
+        # does, fall through to the normal bin resolution in Invoke-InstallRun.
+        if ($script:SCOOP_FROM -and $wantShortcut) {
+            $binItem = @($allItems | Where-Object {
+                $_.Type -eq 'bin' -and (
+                    $_.Label -ieq $wantShortcut -or
+                    $_.Exe -ieq $wantShortcut -or
+                    [IO.Path]::GetFileNameWithoutExtension($_.Exe) -ieq $wantShortcut
+                )
+            }) | Select-Object -First 1
+            if ($binItem) { Invoke-InstallRun; return }
+        }
+        Write-Host "No shortcut matching '$wantShortcut' in ${pkgName}.`n"
+        Write-Host "Available shortcuts:"
+        foreach ($it in $items) { Write-Host "  $($it.Label)  ($($it.Exe))" }
+        exit 1
+    }
 
     if ($items.Count -eq 1) {
         $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $items[0]
@@ -1314,6 +1520,75 @@ function Invoke-Shortcut {
 
     $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected
     exit $rc
+}
+
+function Invoke-BinPath {
+    # Print the resolved path (and manifest args) of a bin inside a package.
+    # The package is installed into the cache first (and reused afterwards);
+    # nothing is executed.
+    $pkg = $script:SCOOP_FROM
+    $wantBin = $null
+    if ($pkg) {
+        # `scoopx binpath --from <package> [bin]`
+        $wantBin = $BIN
+    } elseif ($BIN) {
+        # `scoopx binpath <package> [bin]`
+        $pkg = $BIN
+        if ($BIN_ARGS.Count -gt 0) { $wantBin = $BIN_ARGS[0] }
+    }
+    if (-not $pkg) { Write-Host "ERROR: Usage: scoopx binpath <package> [bin]"; exit 1 }
+
+    $parsed = Get-PackageSpec -Spec $pkg
+    $pkgName = $parsed.Name
+
+    $cacheDir = Install-Package -PkgSpec $pkg -PkgName $pkgName
+    if (-not $cacheDir) { exit 1 }
+
+    # Clear the progress line so the path is machine-readable on its own line.
+    if (-not $SILENT) { Write-Host "`r                                                                                 `r" -NoNewline }
+
+    $manifest = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
+    $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
+
+    $entry = $null
+    if ($wantBin) {
+        $entry = Resolve-BinEntry -CacheDir $cacheDir -PkgName $pkgName -BinName $wantBin -Manifest $manifest
+    } else {
+        # No bin named: accept a package with exactly one bin.
+        $bins = @(Get-ManifestBins -Manifest $manifest)
+        if ($bins.Count -eq 1) {
+            $entry = Resolve-BinEntry -CacheDir $cacheDir -PkgName $pkgName -BinName $bins[0].Exe -Manifest $manifest
+        }
+    }
+
+    if (-not $entry) {
+        if ($wantBin) {
+            Write-Host "ERROR: '$wantBin' not found in '$pkgName'." -ForegroundColor Red
+        } else {
+            Write-Host "ERROR: '$pkgName' does not ship exactly one bin; name one explicitly." -ForegroundColor Red
+        }
+        $bins = @(Get-ManifestBins -Manifest $manifest)
+        if ($bins.Count -gt 0) {
+            Write-Host "Available bins:"
+            foreach ($b in $bins) { Write-Host "  $($b.Label)  ($($b.Exe))" }
+        } else {
+            Write-Host "No bin entries in the manifest. Use 'scoopx listbin $pkgName' on a package that has them."
+        }
+        exit 1
+    }
+
+    if ($JSON_OUT) {
+        [PSCustomObject]@{
+            package = $pkgName
+            bin     = $wantBin
+            path    = $entry.Path
+            args    = @($entry.Args)
+            cached  = $cacheDir
+        } | ConvertTo-Json -Depth 4
+    } else {
+        Write-Output $entry.Path
+    }
+    exit 0
 }
 
 function Invoke-ListBin {
@@ -1397,6 +1672,374 @@ function Invoke-HasBin {
     }
     if (-not $SILENT) { Write-Host "${target}: not found" -ForegroundColor Red }
     exit 1
+}
+
+function Get-ShortcutLinkInfo {
+    # Decode a .lnk into scoopx terms: which cache root it points at, which
+    # package lives there and which file inside <root>\apps\<pkg>\current it
+    # targets. Returns $null for links that do not point into the scoopx cache.
+    param(
+        [string]$LinkPath,
+        [string]$CacheRoot
+    )
+    $shell = New-Object -ComObject WScript.Shell -ErrorAction SilentlyContinue
+    if (-not $shell) { return $null }
+    $sc = $null
+    try { $sc = $shell.CreateShortcut($LinkPath) } catch { return $null }
+    if (-not $sc) { return $null }
+
+    $target = $sc.TargetPath
+    if (-not $target) { return $null }
+
+    $ci = [StringComparison]::OrdinalIgnoreCase
+    $root = $null
+    if ($target.StartsWith($CacheRoot, $ci)) {
+        $root = $CacheRoot
+    } elseif ($sc.WorkingDirectory -and $sc.WorkingDirectory.StartsWith($CacheRoot, $ci)) {
+        $root = $CacheRoot
+    } else {
+        return $null
+    }
+
+    # Layout of a cache root: <hash>\{apps,shims,buckets,persist,cache}...
+    $inCache = $target
+    if (-not $inCache.StartsWith($CacheRoot, $ci)) { $inCache = $sc.WorkingDirectory }
+    $rel = $inCache.Substring($CacheRoot.Length).TrimStart('\', '/')
+    $parts = @($rel -split '[\\/]')
+
+    $hash = if ($parts.Count -ge 1) { $parts[0] } else { $null }
+    $pkg = $null
+    $tail = $null
+    if ($parts.Count -ge 3 -and $parts[1] -eq 'apps') {
+        $pkg = $parts[2]
+        if ($parts.Count -ge 4) {
+            $after = ($parts[3..($parts.Count - 1)] -join '\')
+            # strip the 'current\' hop so the tail is package-relative
+            if ($after -like 'current\*') { $tail = $after.Substring(8) }
+            elseif ($after -eq 'current') { $tail = '' }
+            else { $tail = $after }
+        }
+    }
+
+    return [PSCustomObject]@{
+        Link             = $LinkPath
+        Shortcut         = $sc
+        Target           = $target
+        Arguments        = $sc.Arguments
+        WorkingDirectory = $sc.WorkingDirectory
+        IconLocation     = $sc.IconLocation
+        Hash             = $hash
+        Package          = $pkg
+        Tail             = $tail
+    }
+}
+
+function Get-CanonicalCacheRoot {
+    # The cache root a package "should" live in: <hash> for package//<arch>.
+    # Only roots that actually exist and contain the installed package qualify.
+    param([string]$Package)
+    if (-not $Package) { return $null }
+
+    $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
+    $preferred = @()
+    foreach ($arch in @('64bit', '32bit', 'arm64')) {
+        $h = Get-CacheDirHash -Package $Package -PackageVersion $null -Arch $arch
+        $dir = Join-Path $cacheRoot $h
+        if ((Test-Path $dir) -and (Test-PackageInstalled -PkgDir (Join-Path (Join-Path $dir 'apps') $Package))) {
+            $preferred += $dir
+        }
+    }
+    if ($preferred.Count -gt 0) { return $preferred[0] }
+
+    # No canonical root: fall back to any cache root holding this package.
+    $idxPath = Join-Path $SCOOPX_DATA 'index.json'
+    if (Test-Path $idxPath) {
+        try {
+            $idx = Get-Content $idxPath -Raw | ConvertFrom-Json
+            $match = @($idx.entries.PSObject.Properties | Where-Object {
+                $_.Value.package -and ($_.Value.package -ieq $Package)
+            } | Sort-Object { $_.Value.installed } -Descending)
+            foreach ($p in $match) {
+                $dir = Join-Path $cacheRoot $p.Name
+                if ((Test-Path $dir) -and (Test-PackageInstalled -PkgDir (Join-Path (Join-Path $dir 'apps') $Package))) {
+                    return $dir
+                }
+            }
+        } catch {}
+    }
+    return $null
+}
+
+function Resolve-TargetInCacheRoot {
+    # Map a package-relative tail (e.g. '7zFM.exe', 'NirSoft\x64\iepv.exe') onto
+    # an existing file inside the given cache root. Falls back to finding the
+    # leaf anywhere under <root>\apps\<pkg>\current.
+    param(
+        [string]$Root,
+        [string]$Package,
+        [string]$Tail
+    )
+    if (-not $Root -or -not $Package) { return $null }
+    $current = Join-Path $Root ('apps' + [IO.Path]::DirectorySeparatorChar + $Package + [IO.Path]::DirectorySeparatorChar + 'current')
+    if (-not (Test-Path $current)) { return $null }
+
+    if ($Tail) {
+        $candidate = Join-Path $current $Tail
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
+        $leaf = [IO.Path]::GetFileName($Tail)
+    } else {
+        $leaf = $null
+    }
+    if ($leaf) {
+        $found = Get-ChildItem $current -Recurse -File -Filter $leaf -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($found) { return $found.FullName }
+    }
+    return $null
+}
+
+function Invoke-Links {
+    # Audit the .lnk files scoopx owns (plus, with --system, the real Start Menu /
+    # Desktop) and report links whose target is gone or which point at a cache
+    # root belonging to another package. 'fix' rewrites them to the canonical
+    # cache root and moves stray links out of the real shell folders.
+    param(
+        [string]$Mode = 'check',
+        [bool]$DryRun = $false
+    )
+
+    $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
+    $storeRoot = Join-Path $SCOOPX_DATA 'shortcuts'
+
+    if ($Mode -and ($Mode -notin @('check', 'fix'))) {
+        Write-Host "Unknown links subcommand: $Mode"
+        Write-Host "Usage: scoopx links [check|fix] [--dry-run] [--json] [--system]"
+        exit 1
+    }
+
+    if (-not (Test-Path $cacheRoot)) { Write-Host "No scoopx cache found at $cacheRoot."; exit 0 }
+    if (-not (Test-Path $storeRoot) -and -not $SYSTEM_LINKS) {
+        Write-Host "No scoopx shortcut store found at $storeRoot."
+        Write-Host "Nothing to check. (Links created before 426836e live in the real Start Menu; run with --system to include those.)"
+        exit 0
+    }
+
+    # Collect the .lnk files to inspect.
+    $links = @()
+    if ($SYSTEM_LINKS) {
+        foreach ($root in (Get-ShortcutFolders)) {
+            $links += @(Get-ChildItem $root -Recurse -File -Filter '*.lnk' -Force -ErrorAction SilentlyContinue |
+                ForEach-Object { [PSCustomObject]@{ Path = $_.FullName; InStore = $false } })
+        }
+    }
+    if (Test-Path $storeRoot) {
+        $links += @(Get-ChildItem $storeRoot -Recurse -File -Filter '*.lnk' -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { [PSCustomObject]@{ Path = $_.FullName; InStore = $true } })
+    }
+
+    $rows = @()
+    foreach ($l in $links) {
+        $info = Get-ShortcutLinkInfo -LinkPath $l.Path -CacheRoot $cacheRoot
+        if (-not $info) { continue }   # not a scoopx link
+
+        $canonical = if ($info.Package) { Get-CanonicalCacheRoot -Package $info.Package } else { $null }
+        $canonicalHash = if ($canonical) { Split-Path -Leaf $canonical } else { $null }
+        $targetAlive = Test-Path -LiteralPath $info.Target
+        $wdAlive = if ($info.WorkingDirectory) { Test-Path -LiteralPath $info.WorkingDirectory } else { $true }
+
+        $row = [PSCustomObject]@{
+            Path        = $l.Path
+            Name        = [IO.Path]::GetFileName($l.Path)
+            InStore     = $l.InStore
+            Package     = $info.Package
+            Hash        = $info.Hash
+            Canonical   = $canonicalHash
+            Target      = $info.Target
+            NewTarget   = $null
+            Status      = 'ok'
+            Note        = ''
+        }
+
+        if (-not $info.Package) {
+            $row.Status = 'unknown'
+            $row.Note = 'not under apps<sep><pkg> - leaving alone'
+        } elseif (-not $l.InStore) {
+            # A scoopx link still visible in the real Start Menu / Desktop: it
+            # belongs in the scoopx store, not in the user's menus.
+            $row.Status = 'stray'
+            $row.Note = 'lives in the real Start Menu/Desktop; move it into the scoopx store'
+            if ($targetAlive -and $canonical -and ($info.Hash -ne $canonicalHash)) {
+                $row.NewTarget = Resolve-TargetInCacheRoot -Root $canonical -Package $info.Package -Tail $info.Tail
+            }
+        } elseif (-not $targetAlive -or -not $wdAlive) {
+            # Target gone: try to relocate it inside the canonical root.
+            $relocated = Resolve-TargetInCacheRoot -Root $canonical -Package $info.Package -Tail $info.Tail
+            if ($relocated) {
+                $row.Status = 'relocate'
+                $row.NewTarget = $relocated
+                $row.Note = 'target missing, found the same file in the canonical root'
+            } else {
+                $row.Status = 'dead'
+                $row.Note = "target missing: run 'scoopx binpath $($info.Package) $([IO.Path]::GetFileNameWithoutExtension($info.Tail))'"
+            }
+        } elseif ($canonical -and ($info.Hash -ne $canonicalHash)) {
+            # File exists but under a root that belongs to another package.
+            $relocated = Resolve-TargetInCacheRoot -Root $canonical -Package $info.Package -Tail $info.Tail
+            if ($relocated) {
+                $row.Status = 'drift'
+                $row.NewTarget = $relocated
+                $row.Note = "points into another package's cache root; canonical is $canonicalHash"
+            } else {
+                $row.Status = 'drift'
+                $row.Note = "points into another package's cache root ($canonicalHash) but the file is not there"
+            }
+        }
+
+        $rows += $row
+    }
+
+    if ($rows.Count -eq 0) {
+        if ($JSON_OUT) { Write-Output '[]' } else { Write-Host "No scoopx shortcuts found to check." }
+        exit 0
+    }
+
+    $bad = @($rows | Where-Object { $_.Status -ne 'ok' })
+
+    if ($JSON_OUT) {
+        $payload = @($rows | Select-Object Name, Path, InStore, Package, Hash, Canonical, Status, Target, NewTarget, Note)
+        if ($payload.Count -eq 1) { Write-Output ('[' + ($payload[0] | ConvertTo-Json -Depth 4) + ']') }
+        else { $payload | ConvertTo-Json -Depth 4 }
+    } else {
+        Write-Host "Scoopx shortcuts: $($rows.Count) checked"
+        Write-Host ""
+        foreach ($r in @($rows | Sort-Object @{ Expression = { if ($_.Status -eq 'ok') { 1 } else { 0 } } }, Package, Name)) {
+            $colour = switch ($r.Status) {
+                'ok'       { 'DarkGray' }
+                'drift'    { 'Yellow' }
+                'relocate' { 'Yellow' }
+                'stray'    { 'Magenta' }
+                'dead'     { 'Red' }
+                default    { 'DarkYellow' }
+            }
+            Write-Host ("  {0,-9} {1,-40} {2}" -f $r.Status, $r.Name, $r.Package) -ForegroundColor $colour
+            if ($r.Status -ne 'ok' -and $r.Note) { Write-Host "            $($r.Note)" -ForegroundColor $colour }
+        }
+        Write-Host ""
+        Write-Host "Result: $($rows.Count) checked, $($bad.Count) need attention"
+    }
+
+    if ($Mode -ne 'fix') {
+        if ($bad.Count -gt 0 -and -not $JSON_OUT) {
+            Write-Host "`nRun 'scoopx links fix' to rewrite them (add --dry-run to preview)."
+        }
+        exit $(if ($bad.Count -gt 0) { 1 } else { 0 })
+    }
+
+    # ---- fix ----
+    if ($bad.Count -eq 0) {
+        Write-Host "Nothing to fix."
+        exit 0
+    }
+
+    $logPath = Join-Path $SCOOPX_DATA 'links-fix.tsv'
+    $logLines = @()
+    if (-not (Test-Path $logPath)) { $logLines += "time`tlink`told target`tnew target`tstatus" }
+    $fixed = 0; $moved = 0; $failed = 0
+
+    if (-not $DryRun) { Write-Host "" }
+
+    foreach ($r in $bad) {
+        if ($r.InStore -eq $false) {
+            # A link still sitting in the real Start Menu / Desktop: move it
+            # into the scoopx store instead of leaving it there (same policy as
+            # the 426836e rollback).
+            $relPath = $r.Path
+            foreach ($root in (Get-ShortcutFolders)) {
+                if ($relPath.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+                    $relPath = $relPath.Substring($root.Length).TrimStart('\', '/')
+                    break
+                }
+            }
+            if ($relPath -like 'Programs\*') { $relPath = $relPath.Substring(9) }
+            $dest = Join-Path (Join-Path $storeRoot 'Programs') $relPath
+            $destDir = Split-Path -Parent $dest
+            if ($DryRun) {
+                Write-Host "  would move  $($r.Name)"
+                Write-Host "          -> $dest"
+                continue
+            }
+            try {
+                if ($destDir -and -not (Test-Path $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }
+                if (Test-Path -LiteralPath $dest) {
+                    $dest = Join-Path $destDir ("{0}-{1}.lnk" -f [IO.Path]::GetFileNameWithoutExtension($dest), [guid]::NewGuid().ToString('N').Substring(0, 8))
+                }
+                Move-Item -LiteralPath $r.Path -Destination $dest -Force -ErrorAction Stop
+                $logLines += "$((Get-Date -Format o))`t$($r.Path)`t$($r.Target)`t$dest`tmoved"
+                $moved++
+                Write-Host "  moved       $($r.Name) -> $dest"
+            } catch {
+                $failed++
+                Write-Host "  FAILED move $($r.Name): $($_.Exception.Message)" -ForegroundColor Red
+            }
+            continue
+        }
+
+        if (-not $r.NewTarget) {
+            $failed++
+            Write-Host "  LEAVE       $($r.Name) -- $($r.Note)" -ForegroundColor Red
+            continue
+        }
+
+        if ($DryRun) {
+            Write-Host "  would rewrite $($r.Name)"
+            Write-Host "          from $($r.Target)"
+            Write-Host "          to   $($r.NewTarget)"
+            continue
+        }
+
+        try {
+            $info = Get-ShortcutLinkInfo -LinkPath $r.Path -CacheRoot $cacheRoot
+            $sc = $info.Shortcut
+            $oldTarget = $sc.TargetPath
+            $oldRoot = $cacheRoot + [IO.Path]::DirectorySeparatorChar + $info.Hash
+            $newRoot = $null
+            $appsIdx = $r.NewTarget.IndexOf([IO.Path]::DirectorySeparatorChar + 'apps' + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
+            if ($appsIdx -gt 0) { $newRoot = $r.NewTarget.Substring(0, $appsIdx) }
+            $sc.TargetPath = $r.NewTarget
+
+            # Working directory: move it from the old root to the new one while
+            # keeping its position below <root>\apps\<pkg>, so 'current' stays
+            # 'current' and 'current\sub' stays 'current\sub'.
+            $wd = $sc.WorkingDirectory
+            if ($newRoot -and $wd -and $wd.StartsWith($oldRoot, [StringComparison]::OrdinalIgnoreCase)) {
+                $wdTail = $wd.Substring($oldRoot.Length).TrimStart('\', '/')
+                $sc.WorkingDirectory = $newRoot + [IO.Path]::DirectorySeparatorChar + $wdTail
+            } elseif (-not $wd) {
+                # No working directory recorded: derive it from the target.
+                $sc.WorkingDirectory = Split-Path -Parent $r.NewTarget
+            }
+            # Icon: keep an explicit icon file, otherwise leave ',0' alone so
+            # the icon follows the new target automatically.
+            $sc.Save()
+            $logLines += "$((Get-Date -Format o))`t$($r.Path)`t$oldTarget`t$($r.NewTarget)`t$($r.Status)"
+            $fixed++
+            Write-Host "  fixed       $($r.Name) [$($r.Status)] -> $($r.NewTarget)"
+        } catch {
+            $failed++
+            Write-Host "  FAILED      $($r.Name): $($_.Exception.Message)" -ForegroundColor Red
+        }
+    }
+
+    if ($DryRun) {
+        Write-Host "`nDry run: $($bad.Count) link(s) would be touched. Re-run without --dry-run to apply."
+        exit 0
+    }
+
+    if ($fixed -gt 0 -or $moved -gt 0) { Add-Content -LiteralPath $logPath -Value $logLines -Encoding UTF8 }
+    Write-Host ""
+    Write-Host "Rewritten: $fixed, moved: $moved, left alone: $failed"
+    if ($moved -gt 0 -or $fixed -gt 0) { Write-Host "Log: $logPath" }
+    exit $(if ($failed -gt 0) { 1 } else { 0 })
 }
 
 function Get-CacheEntries {
@@ -1559,8 +2202,22 @@ function Verify-Cache {
                 }
             }
 
-            # 3. Manifest in buckets
-            $manifest = Get-ChildItem (Join-Path $cp 'buckets') -Recurse -Filter '*.json' -ErrorAction SilentlyContinue | Select-Object -First 1
+            # 3. Manifest: <buckets>\<bucket>\bucket\<pkg>.json (PowerShell does not
+            # recurse into the buckets junctions, so look inside them explicitly),
+            # falling back to the manifest scoop saved next to the app.
+            $manifest = $null
+            $bucketsDir = Join-Path $cp 'buckets'
+            if (Test-Path $bucketsDir) {
+                foreach ($b in (Get-ChildItem $bucketsDir -Directory -Force -ErrorAction SilentlyContinue)) {
+                    $hit = Get-ChildItem (Join-Path $b.FullName 'bucket') -Filter "$pkg.json" -File -Force -ErrorAction SilentlyContinue |
+                        Select-Object -First 1
+                    if ($hit) { $manifest = $hit; break }
+                }
+            }
+            if (-not $manifest) {
+                $appManifest = Join-Path (Join-Path (Join-Path $cp 'apps') $pkg) 'current\manifest.json'
+                if (Test-Path $appManifest) { $manifest = Get-Item $appManifest -Force }
+            }
             if (-not $manifest) {
                 $issues += "manifest missing"
             } else {
@@ -1715,7 +2372,8 @@ $SILENT = $false; $NO_CLEANUP = $false; $NO_CACHE = $false
 $VERBOSE = $false; $ISOLATED = $false; $CACHE_FIX = $false; $JSON_OUT = $false
 $script:SCOOP_FROM = $null; $SCOOP_INDEP = $false; $SCOOP_SKIP_HASH = $false
 $SCOOP_NO_UPDATE = $true; $SCOOP_ARCH = $null
-$PACKAGE = $null; $BIN = $null; $BIN_ARGS = @()
+$PACKAGE = $null; $BIN = $null; $BIN_ARGS = @(); $SHORTCUT = $null
+$SYSTEM_LINKS = $false; $DRY_RUN = $false
 $SUBCOMMAND = $null; $SUBCOMMAND_ARG = $null; $SUBCOMMAND_ARG2 = $null
 
 $allArgs = $args
@@ -1739,7 +2397,13 @@ while ($i -lt $allArgs.Count) {
     if ($arg -eq 'help') { $SUBCOMMAND = 'help'; $i++; if ($i -lt $allArgs.Count) { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }; continue }
     if ($arg -eq 'shortcut') { $SUBCOMMAND = 'shortcut'; $i++; continue }
     if ($arg -eq 'listbin') { $SUBCOMMAND = 'listbin'; $i++; continue }
+    if ($arg -eq 'binpath' -or $arg -eq 'which') { $SUBCOMMAND = 'binpath'; $i++; continue }
     if ($arg -eq 'hasbin') { $SUBCOMMAND = 'hasbin'; $i++; continue }
+    if ($arg -eq 'links') {
+        $SUBCOMMAND = 'links'; $i++
+        if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }
+        continue
+    }
     if ($arg -eq 'cached' -or $arg -eq 'listcached') { $SUBCOMMAND = 'cached'; $i++; if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }; continue }
     if ($arg -eq '--silent' -or $arg -eq '-q') { $SILENT = $true; $i++; continue }
     if ($arg -eq '--keep') { $NO_CLEANUP = $true; $i++; continue }
@@ -1748,12 +2412,26 @@ while ($i -lt $allArgs.Count) {
     if ($arg -eq '--isolated') { $ISOLATED = $true; $i++; continue }
     if ($arg -eq '--fix') { $CACHE_FIX = $true; $i++; continue }
     if ($arg -eq '--json') { $JSON_OUT = $true; $i++; continue }
+    if ($arg -eq '--system') { $SYSTEM_LINKS = $true; $i++; continue }
+    if ($arg -eq '--dry-run') { $DRY_RUN = $true; $i++; continue }
     if ($arg -eq '--help' -or $arg -eq '-h') { Show-Help; exit 0 }
     if ($arg -eq '--independent' -or $arg -eq '-i') { $SCOOP_INDEP = $true; $i++; continue }
     if ($arg -eq '--skip-hash-check' -or $arg -eq '-s') { $SCOOP_SKIP_HASH = $true; $i++; continue }
     if ($arg -eq '--no-update-scoop' -or $arg -eq '-u') { $SCOOP_NO_UPDATE = $true; $i++; continue }
     if ($arg -eq '--arch' -or $arg -eq '-a') { $i++; if ($i -lt $allArgs.Count) { $SCOOP_ARCH = $allArgs[$i]; $i++ }; continue }
-    if ($arg -eq '--from') { $i++; if ($i -lt $allArgs.Count) { $script:SCOOP_FROM = $allArgs[$i]; $i++ }; continue }
+    if ($arg -eq '--from') {
+        $i++
+        if ($i -ge $allArgs.Count) { Write-Host "ERROR: --from needs a package (name, name@version, manifest URL or path)"; exit 1 }
+        $script:SCOOP_FROM = $allArgs[$i]; $i++; continue
+    }
+    if ($arg -eq '--shortcut') {
+        $i++
+        if ($i -ge $allArgs.Count) { Write-Host "ERROR: --shortcut needs a shortcut name (the .lnk extension is optional)"; exit 1 }
+        $SHORTCUT = $allArgs[$i]; $i++; continue
+    }
+    # `scoopx shortcut <pkg> <shortcut> [args...]`: the second positional is the
+    # shortcut name, everything after it is passed to the shortcut.
+    if ($SUBCOMMAND -eq 'shortcut' -and $BIN -and -not $SHORTCUT) { $SHORTCUT = $arg; $i++; continue }
     if (-not $BIN) { $BIN = $arg; $i++; continue }
     $BIN_ARGS += $arg; $i++
 }
@@ -1781,6 +2459,8 @@ switch ($SUBCOMMAND) {
     'help'     { Show-Help -Command $SUBCOMMAND_ARG; exit 0 }
     'shortcut' { Invoke-Shortcut; exit $LASTEXITCODE }
     'listbin'  { Invoke-ListBin; exit $LASTEXITCODE }
+    'binpath'  { Invoke-BinPath; exit $LASTEXITCODE }
+    'links'    { Invoke-Links -Mode $SUBCOMMAND_ARG -DryRun $DRY_RUN; exit $LASTEXITCODE }
     'hasbin'   { Invoke-HasBin; exit $LASTEXITCODE }
 }
 

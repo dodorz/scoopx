@@ -17,7 +17,7 @@ scoopx mdcat@2.7.0 README.md
 - **Fast repeat runs** — installs are cached by `package/version/arch` hash and reused.
 - **Reuses what you already have** — manifests come from your existing buckets, and packages already installed in your real Scoop are copied instead of re-downloaded.
 - **Single-bin packages just run** — `scoopx aria2` runs `aria2c` without asking; only ambiguous packages show a picker.
-- **Inspection helpers** — `shortcut`, `listbin` and `hasbin` let you discover binaries and use them from scripts.
+- **Inspection helpers** — `shortcut`, `binpath`, `listbin` and `hasbin` let you discover binaries and use them from scripts.
 - **Cache maintenance** — `cached`, `cache info`, `cache purge`, `cache verify [--fix]`.
 - **Single file** — one `.bat` with embedded PowerShell, no dependencies, no install step.
 
@@ -58,8 +58,10 @@ Make sure `%USERPROFILE%\Tools\bin` is on your `PATH`.
 
 ```
 scoopx <bin> [args...]
-scoopx --from <package> <bin> [args...]
-scoopx shortcut <package>
+scoopx --from <package> <bin|shortcut>[.lnk] [args...]
+scoopx shortcut <package> [shortcut[.lnk]] [args...]
+scoopx binpath <package> [bin] [--json]
+scoopx links [check|fix] [--dry-run] [--json] [--system]
 scoopx listbin <package>
 scoopx hasbin [--from <package>] [binary]
 scoopx cached [package] [--json]
@@ -72,7 +74,11 @@ scoopx cache [info|list|purge|verify] [package]
 |---|---|
 | `<bin> [args...]` | Run a binary. Resolved from `PATH` first, otherwise from the cache. |
 | `--from <pkg> <bin> [args...]` | Install `<pkg>` temporarily and run `<bin>` from it. |
-| `shortcut <pkg>` | List the shortcuts a package would install, and choose one to run. |
+| `--from <pkg> <shortcut>[.lnk]` | Run a manifest shortcut instead of a bin; the `.lnk` extension is optional. |
+| `--shortcut <name>` | Force shortcut resolution for a `--from` name that could be either. |
+| `shortcut <pkg> [sc[.lnk]]` | List the shortcuts a package would install, and choose one to run — or run the named one directly. |
+| `binpath <pkg> [bin] [--json]` | Print the absolute path of a bin inside the package (installs into the cache, runs nothing). |
+| `links [check\|fix] [--dry-run] [--json] [--system]` | Audit the shortcuts scoopx owns: dead targets, targets pointing into another package's cache root, and links left in the real Start Menu/Desktop. `fix` rewrites/relocates them. |
 | `listbin <pkg>` | List `bin` entries from the package manifest (no install performed). |
 | `hasbin [--from <pkg>] [bin]` | Check whether a binary exists. Prints a result and sets the exit code. |
 | `cached [pkg] [--json]` | List the applications currently cached (alias for `cache list`). |
@@ -96,8 +102,10 @@ scoopx cache [info|list|purge|verify] [package]
 | `--silent`, `-q` | Suppress progress output. |
 | `--keep` | Keep the cache directory after the run. |
 | `--verbose` | Verbose diagnostics. |
-| `--json` | With `cached` / `cache list`: machine-readable output. |
-| `--fix` | With `cache verify`: delete broken entries. |
+| `--json` | With `cached` / `cache list` / `binpath` / `links check`: machine-readable output. |
+| `--fix` | With `cache verify`: delete broken entries; with `links`: rewrite broken links. |
+| `--dry-run` | With `links fix`: show what would change, modify nothing. |
+| `--system` | With `links`: also scan the real Start Menu and Desktop. |
 | `--help`, `-h` | Show help. |
 
 ### Package specs (`--from`)
@@ -110,6 +118,15 @@ scoopx cache [info|list|purge|verify] [package]
 | `https://.../app.json` | Manifest URL. |
 | `C:\path\to\app.json` | Local manifest file. |
 
+### Shortcut names
+
+A name given to `shortcut` / `--from` is matched against the manifest `shortcuts`:
+exact label (`7-Zip File Manager`), exact exe (`7zFM` / `7zFM.exe`), or a
+case-insensitive substring of either. A trailing `.lnk` is ignored, so
+`scoopx --from 7zip '7-Zip File Manager'` and
+`scoopx --from 7zip '7-Zip File Manager.lnk'` run the same shortcut. Bins still
+win when a name matches a bin exactly.
+
 ## Examples
 
 ```powershell
@@ -121,9 +138,20 @@ scoopx --from gh@2.7.0 gh --version
 
 # Pick a GUI entry point from a package
 scoopx shortcut 7zip
+scoopx shortcut 7zip '7-Zip File Manager.lnk'
+scoopx --from 7zip '7-Zip File Manager'   # same thing
 
 # Discover what a package ships
 scoopx listbin 7zip
+
+# Get the absolute path of a bin (the package is cached, nothing is run)
+$sevenZip = scoopx binpath 7zip 7zFM -q
+scoopx binpath aria2            # a package with a single bin is enough
+
+# Audit the shortcuts scoopx owns (add --system to include the real Start Menu)
+scoopx links
+scoopx links fix --dry-run
+scoopx links fix --system
 
 # Use in scripts: exit code 0 = found, 1 = not found
 if (scoopx hasbin git) { 'git available' }
@@ -155,6 +183,7 @@ scoopx cache purge
 - `--isolated` and `--no-cache` bypass the cache for one run.
 - `cached` (alias `cache list`) prints package, version, arch, size, status and install date; `--json` returns the same data as JSON. Directories without an index entry are reported as `unindexed`.
 - `cache verify` checks directories, junctions (`apps`, `persist`, `cache`, `current`), manifests and `env_add.json`; `--fix` removes broken entries.
+- `links` audits the shortcuts scoopx owns under `%LOCALAPPDATA%\scoopx\shortcuts`: targets that no longer exist (`dead`), targets that work but sit in another package's cache root (`drift`), and links still visible in the real Start Menu/Desktop (`stray`, needs `--system`). `links fix` rewrites the target to the package's own cache root, relocates dead targets when the same file exists elsewhere, and moves stray links into the store. Every change is appended to `%LOCALAPPDATA%\scoopx\links-fix.tsv`.
 
 See [docs/scoopx.md](docs/scoopx.md) for the full design write-up.
 
@@ -162,8 +191,8 @@ See [docs/scoopx.md](docs/scoopx.md) for the full design write-up.
 
 | Code | Meaning |
 |---|---|
-| `0` | Success / binary found (`hasbin`) |
-| `1` | Failure / binary or package not found (`hasbin`) |
+| `0` | Success / binary found (`hasbin`) / nothing wrong (`links check`) |
+| `1` | Failure / binary or package not found (`hasbin`) / links needing attention (`links check`), links that could not be fixed (`links fix`) |
 | other | Exit code of the invoked binary |
 
 ## Uninstall
