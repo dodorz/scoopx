@@ -25,7 +25,7 @@ exit /b %errorlevel%
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.6.0'
+$VERSION = '1.6.1'
 
 # ============================================================================
 # Helper functions (defined first)
@@ -33,15 +33,48 @@ $VERSION = '1.6.0'
 
 function Get-CacheDirHash {
     # Cache key = first 16 hex chars of SHA256("package/version/arch").
+    # The package name is lower-cased so `scoopx Aria2` and `scoopx aria2` map to
+    # the same root instead of growing a duplicate one (Windows paths are
+    # case-insensitive, the hash is not).
     param(
         [string]$Package,
         [string]$PackageVersion,
         [string]$Arch
     )
-    $input = "$Package/$PackageVersion/$Arch"
+    $input = "$($Package.ToLowerInvariant())/$PackageVersion/$Arch"
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($input)
     $hex = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-',''
     return $hex.Substring(0, 16)
+}
+
+function Resolve-ExistingCacheRoot {
+    # Adopt an already-installed root for this package instead of creating a new
+    # one. Needed because older keys were built from the package's on-disk
+    # casing and because index.json may have drifted; a root on disk that really
+    # holds the package is the source of truth. Returns $null when there is none
+    # (or when several candidates disagree on the version).
+    param(
+        [string]$Package,
+        [string]$Version,
+        [string]$Arch
+    )
+    $hits = @(Find-CacheRootsForPackage -Package $Package)
+    if ($hits.Count -eq 0) { return $null }
+    $candidates = @()
+    foreach ($key in $hits) {
+        $root = Join-Path (Join-Path $SCOOPX_DATA 'cache') $key
+        $pkgDir = Join-Path (Join-Path $root 'apps') $Package
+        $dir = @(Get-ChildItem -LiteralPath $pkgDir -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne 'current' } | Select-Object -First 1)
+        $ver = if ($dir.Count -gt 0) { $dir[0].Name } else { $null }
+        if ($Version -and $ver -and ($ver -ne $Version)) { continue }
+        $meta = Get-CacheRootMetadata -Root $root -Package $Package
+        if ($Arch -and $Arch -ne 'unknown' -and $meta.Arch -and ($meta.Arch -ne $Arch)) { continue }
+        $candidates += [PSCustomObject]@{ Key = $key; Root = $root; Version = $ver; Meta = $meta }
+    }
+    if ($candidates.Count -eq 0) { return $null }
+    $picked = @($candidates | Sort-Object { if ($_.Meta.Installed) { [datetime]$_.Meta.Installed } else { [datetime]::MinValue } } -Descending)[0]
+    return $picked.Key
 }
 
 function Show-Help {
@@ -192,8 +225,9 @@ function Show-Help {
     Write-Host "  cache info                    Show cache usage"
     Write-Host "  cache list [pkg]              List cached packages (--json supported)"
     Write-Host "  cache purge                   Remove all cached packages"
-    Write-Host "  cache purge <pkg>             Remove specific package from cache"
-    Write-Host "  cache verify                  Check cache integrity"
+    Write-Host "  cache purge <pkg>             Remove specific package from cache (index or disk)"
+    Write-Host "  cache verify [--fix]          Check cache integrity; --fix removes broken roots"
+    Write-Host "                                and re-indexes usable ones already on disk"
     Write-Host ""
     Write-Host "Package Formats (--from):"
     Write-Host "  <package>                    Package name (uses cached version if available)"
@@ -309,14 +343,21 @@ function Get-ManifestBins {
 }
 
 function Test-PackageInstalled {
-    # True when the package directory actually contains the app (a current
-    # junction/link or at least one version directory).
+    # True when the package directory really contains the app: a `current` link
+    # that resolves to something non-empty, or a version directory with files.
+    # An empty `current` left behind by a failed install must NOT count, or the
+    # next run sees a cache hit and dies with "Not found: <exe>" instead of
+    # reinstalling (that was the `scoopx XXX` -> `cache purge XXX` mismatch).
     param([string]$PkgDir)
-    if (-not $PkgDir -or -not (Test-Path $PkgDir)) { return $false }
-    if (Test-Path (Join-Path $PkgDir 'current')) { return $true }
-    $verDir = Get-ChildItem $PkgDir -Directory -ErrorAction SilentlyContinue |
+    if (-not $PkgDir -or -not (Test-Path -LiteralPath $PkgDir)) { return $false }
+    $current = Join-Path $PkgDir 'current'
+    if (Test-Path -LiteralPath $current) {
+        return [bool]@(Get-ChildItem -LiteralPath $current -Force -ErrorAction SilentlyContinue).Count
+    }
+    $verDir = Get-ChildItem -LiteralPath $PkgDir -Directory -Force -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -ne 'current' } | Select-Object -First 1
-    return [bool]$verDir
+    if (-not $verDir) { return $false }
+    return [bool]@(Get-ChildItem -LiteralPath $verDir.FullName -Force -ErrorAction SilentlyContinue).Count
 }
 
 function Get-RealScoopRoot {
@@ -882,6 +923,117 @@ function Remove-Junction {
     }
 }
 
+function Remove-CacheRoot {
+    # Delete a cache root without ever walking through a junction. A root holds
+    # junctions into the real Scoop: persist\ and cache\ at the top level and
+    # one junction per reused dependency inside apps\. Unlinking them first
+    # guarantees purge/verify can never delete the real installation.
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    $rootItem = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $rootItem) { return }
+    if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Remove-Junction -Path $Path
+        return
+    }
+    $links = @(Get-ChildItem -LiteralPath $Path -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
+    foreach ($lnk in $links) { Remove-Junction -Path $lnk.FullName }
+    Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $Path) { cmd /c rmdir /s /q "$Path" 2>$null }
+}
+
+function Find-CacheRootsForPackage {
+    # Cache roots on disk whose own package is this package (case-insensitive,
+    # reused-dep junctions and Scoop's helpers excluded). index.json only lists
+    # successful installs, so purge and cache-hit adoption need this to reach
+    # roots left behind by a failed or older install.
+    param([string]$Package)
+    $hits = @()
+    if (-not $Package) { return $hits }
+    $rootDir = Join-Path $SCOOPX_DATA 'cache'
+    if (-not (Test-Path -LiteralPath $rootDir)) { return $hits }
+    foreach ($root in (Get-ChildItem -LiteralPath $rootDir -Directory -Force -ErrorAction SilentlyContinue)) {
+        $own = Get-RootOwnPackage -RootKey $root.Name -RootPath $root.FullName -IndexPackage $null
+        if ($own -and ($own -ieq $Package)) { $hits += $root.Name }
+    }
+    return $hits
+}
+
+function Get-RootOwnPackage {
+    # Which package a cache root belongs to. A root can contain more than one
+    # real directory: older installs unpacked Scoop's own helpers (7zip,
+    # lessmsi, innounp, dark) next to the package, so `apps\` alone is
+    # ambiguous. Prefer the package whose name reproduces the root's key, then
+    # the package the index remembers, then anything that is not a helper.
+    param(
+        [string]$RootKey,
+        [string]$RootPath,
+        [string]$IndexPackage
+    )
+    $appsDir = Join-Path $RootPath 'apps'
+    if (-not (Test-Path -LiteralPath $appsDir)) { return $null }
+    $candidates = @(Get-ChildItem -LiteralPath $appsDir -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+    if ($candidates.Count -eq 0) { return $null }
+
+    if ($RootKey) {
+        foreach ($c in $candidates) {
+            foreach ($arch in @('64bit', '32bit', 'arm64', 'unknown')) {
+                if ((Get-CacheDirHash -Package $c.Name -PackageVersion $null -Arch $arch) -eq $RootKey) { return $c.Name }
+            }
+        }
+    }
+    if ($IndexPackage) {
+        $hit = @($candidates | Where-Object { $_.Name -ieq $IndexPackage })
+        if ($hit.Count -gt 0) { return $hit[0].Name }
+    }
+    # Scoop's install helpers, never the package the root was made for.
+    $helpers = @('7zip', 'lessmsi', 'innounp', 'innounp-unicode', 'dark', 'scoop')
+    $real = @($candidates | Where-Object { $helpers -notcontains $_.Name.ToLowerInvariant() })
+    if ($real.Count -gt 0) { return $real[0].Name }
+    return $candidates[0].Name
+}
+
+function Get-CacheRootMetadata {
+    # Read package/version/arch/date straight from an installed cache root, so
+    # index.json (derived metadata) can be rebuilt after it drifted or was lost.
+    param(
+        [string]$Root,
+        [string]$Package
+    )
+    $meta = [PSCustomObject]@{
+        Package   = $Package
+        Version   = $null
+        Arch      = $null
+        Installed = $null
+        Bucket    = $null
+    }
+    if (-not $Package -or -not $Root) { return $meta }
+    $pkgDir = Join-Path (Join-Path $Root 'apps') $Package
+    if (-not (Test-Path -LiteralPath $pkgDir)) { return $meta }
+    $verDir = @(Get-ChildItem -LiteralPath $pkgDir -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'current' } | Select-Object -First 1)
+    if ($verDir.Count -gt 0) {
+        $meta.Version = $verDir[0].Name
+        $meta.Installed = $verDir[0].LastWriteTime.ToString('o')
+    } else {
+        $meta.Installed = (Get-Item -LiteralPath $pkgDir -Force).LastWriteTime.ToString('o')
+    }
+    foreach ($dir in @((Join-Path $pkgDir 'current'), $(if ($verDir.Count -gt 0) { $verDir[0].FullName } else { $null }))) {
+        if (-not $dir) { continue }
+        $sj = Join-Path $dir 'install.json'
+        if (-not (Test-Path -LiteralPath $sj)) { continue }
+        try {
+            $j = Get-Content -LiteralPath $sj -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($j.architecture) { $meta.Arch = [string]$j.architecture }
+            if ($j.bucket) { $meta.Bucket = [string]$j.bucket }
+        } catch { }
+        if ($meta.Arch) { break }
+    }
+    return $meta
+}
+
 function Get-FileHashString {
     param([string]$Path)
     try {
@@ -1105,9 +1257,32 @@ function Install-Package {
     # failed or partial install is retried instead of reused.
     $cachedPkgDir = Join-Path (Join-Path $cacheDir 'apps') $parsed.Name
     $cacheHit = (-not $ISOLATED) -and (Test-Path $cacheDir) -and (-not $NO_CACHE) -and (Test-PackageInstalled -PkgDir $cachedPkgDir)
+
+    # The key is a hash of the name/version/arch, so a root can exist under a key
+    # this run would not compute: older keys kept the package's on-disk casing
+    # (`Aria2` vs `aria2`) and index.json may drift. A root on disk that really
+    # holds the package wins over creating a second copy of it.
+    if (-not $cacheHit -and -not $ISOLATED -and -not $NO_CACHE) {
+        $existingKey = Resolve-ExistingCacheRoot -Package $parsed.Name -Version $hashVersion -Arch $arch
+        if ($existingKey -and ($existingKey -ne $hash)) {
+            $existingDir = Join-Path $SCOOPX_DATA "cache\$existingKey"
+            if (Test-PackageInstalled -PkgDir (Join-Path (Join-Path $existingDir 'apps') $parsed.Name)) {
+                if ($VERBOSE) { Write-Host "[verbose] Reusing existing cache root $existingKey for $($parsed.Name) (key would be $hash)" -ForegroundColor Cyan }
+                $hash = $existingKey
+                $cacheDir = $existingDir
+                $cachedPkgDir = Join-Path (Join-Path $cacheDir 'apps') $parsed.Name
+                $cacheHit = $true
+            }
+        }
+    }
+
     if ($VERBOSE -and (Test-Path $cacheDir) -and -not $cacheHit) {
         Write-Host "[verbose] Cache entry exists but package is missing/incomplete: $cachedPkgDir (reinstalling)" -ForegroundColor Yellow
     }
+
+    # Remember whether this run creates the root, so a failed install can remove
+    # it instead of leaving residue the next run mistakes for a cache hit.
+    $cacheDirExisted = Test-Path -LiteralPath $cacheDir
 
     # Junction real scoop's apps/persist/cache (unless --isolated)
     $cacheApps = Join-Path $cacheDir 'apps'
@@ -1151,6 +1326,25 @@ function Install-Package {
 
     if ($cacheHit) {
         if ($VERBOSE) { Write-Host "[verbose] Cache hit: $hash ($($parsed.Name) $arch)" }
+
+        # A hit can come from a root index.json has not recorded yet (adopted by
+        # Resolve-ExistingCacheRoot, or an old unindexed root). The disk is the
+        # truth, so write the derived metadata back instead of leaving the index
+        # blind to a root `cache purge`/`verify` would then report as unknown.
+        $diskMeta = Get-CacheRootMetadata -Root $cacheDir -Package $parsed.Name
+        $idxEntry = $idx.entries.PSObject.Properties[$hash]
+        if (-not $idxEntry -or -not $idxEntry.Value.version -or -not $idxEntry.Value.arch) {
+            $entry = [ordered]@{
+                package   = $parsed.Name
+                version   = $(if ($diskMeta.Version) { $diskMeta.Version } else { $hashVersion })
+                arch      = $(if ($diskMeta.Arch) { $diskMeta.Arch } else { $(if ($arch -ne 'unknown') { $arch } else { $null }) })
+                installed = $(if ($diskMeta.Installed) { $diskMeta.Installed } else { (Get-Date -Format o) })
+            }
+            if ($diskMeta.Bucket) { $entry.bucket = $diskMeta.Bucket }
+            $idx.entries | Add-Member -NotePropertyName $hash -NotePropertyValue $entry -Force
+            $idx | ConvertTo-Json -Depth 5 | Set-Content $cacheIdxPath -Encoding UTF8
+            if ($VERBOSE) { Write-Host "[verbose] Indexed existing root $hash ($($entry.version) $($entry.arch))" }
+        }
 
         $pkgDir = Join-Path (Join-Path $cacheDir 'apps') $parsed.Name
         $current = Join-Path $pkgDir 'current'
@@ -1330,15 +1524,20 @@ function Install-Package {
                 }
             }
 
+            # Record the real installed version/arch read from the disk, not just
+            # whatever the spec resolved to: the key deliberately ignores the
+            # version, so index.json is the only place the version is kept.
+            $diskMeta = Get-CacheRootMetadata -Root $cacheDir -Package $parsed.Name
             $entry = [ordered]@{
-                package = $parsed.Name
-                version = $hashVersion
-                arch = $arch
-                installed = (Get-Date -Format o)
+                package   = $parsed.Name
+                version   = $(if ($diskMeta.Version) { $diskMeta.Version } else { $hashVersion })
+                arch      = $(if ($diskMeta.Arch) { $diskMeta.Arch } else { $(if ($arch -ne 'unknown') { $arch } else { $null }) })
+                installed = $(if ($diskMeta.Installed) { $diskMeta.Installed } else { (Get-Date -Format o) })
             }
+            if ($diskMeta.Bucket) { $entry.bucket = $diskMeta.Bucket }
             $idx.entries | Add-Member -NotePropertyName $hash -NotePropertyValue $entry -Force
             $idx | ConvertTo-Json -Depth 5 | Set-Content $cacheIdxPath -Encoding UTF8
-            if ($VERBOSE) { Write-Host "[verbose] Cached: $hash ($($parsed.Name) $arch)" }
+            if ($VERBOSE) { Write-Host "[verbose] Cached: $hash ($($parsed.Name) $($entry.version) $($entry.arch))" }
         } elseif (-not $alreadyInstalled) {
             # scoop install failed (download timeout, hash mismatch, ...): show
             # scoop's own error instead of pretending the install succeeded
@@ -1346,6 +1545,7 @@ function Install-Package {
             Write-Host "[scoopx] ERROR: scoop failed to install '$PkgSpec'." -ForegroundColor Red
             foreach ($line in $scoopOutput) { if ($line) { Write-Host "  $line" } }
             Write-Host "[scoopx] Nothing was installed. Fix the problem above and run again." -ForegroundColor Red
+            if (-not $cacheDirExisted) { Remove-CacheRoot -Path $cacheDir }
             return $null
         }
     }
@@ -1407,6 +1607,7 @@ function Install-Package {
             Write-Host "[scoopx] scoop reported:"
             foreach ($line in $scoopOutput) { if ($line) { Write-Host "  $line" } }
         }
+        if (-not $cacheDirExisted) { Remove-CacheRoot -Path $cacheDir }
         return $null
     }
 
@@ -1504,6 +1705,10 @@ function Invoke-Default {
     if (-not $cacheDir) { exit 1 }
 
     # Resolve the binary the same way --from does (manifest bin, shims, apps).
+    # Use the parsed package name: $pkgName was never defined here, so the
+    # manifest lookup and app dir resolution ran against $null and only worked
+    # by falling back to a scan of every apps\ directory.
+    $pkgName = (Get-PackageSpec -Spec $pkg).Name
     $manifest = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
     $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
     $resolved = Resolve-BinEntry -CacheDir $cacheDir -PkgName $pkgName -BinName $binToRun -Manifest $manifest
@@ -2254,14 +2459,18 @@ function Invoke-Links {
 }
 
 function Get-CacheEntries {
-    # Normalised view of the cache: index.json entries plus cache directories
-    # that exist on disk without an index entry (e.g. after a lost index).
+    # Normalised view of the cache for humans and for `cache verify`. The
+    # directories on disk are the source of truth; index.json is derived
+    # metadata (package/version/arch/date) that can drift, because a failed
+    # install is never recorded and a lost index loses everything.
+    # Every on-disk root is returned. A root missing from the index gets
+    # Indexed = $false and its metadata read back from the disk.
     $entries = @()
     $idxPath = Join-Path $SCOOPX_DATA 'index.json'
 
-    if (Test-Path $idxPath) {
+    if (Test-Path -LiteralPath $idxPath) {
         try {
-            $idx = Get-Content $idxPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            $idx = Get-Content -LiteralPath $idxPath -Raw -ErrorAction Stop | ConvertFrom-Json
             if ($idx.entries) {
                 foreach ($key in $idx.entries.PSObject.Properties.Name) {
                     $e = $idx.entries.$key
@@ -2271,6 +2480,7 @@ function Get-CacheEntries {
                         Version   = $(if ($e.version) { [string]$e.version } else { $null })
                         Arch      = $(if ($e.arch) { [string]$e.arch } else { $null })
                         Installed = $(if ($e.installed) { [string]$e.installed } else { $null })
+                        Indexed   = $true
                         Path      = (Join-Path $SCOOPX_DATA "cache\$key")
                     }
                 }
@@ -2281,18 +2491,20 @@ function Get-CacheEntries {
     }
 
     $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
-    if (Test-Path $cacheRoot) {
+    if (Test-Path -LiteralPath $cacheRoot) {
         $known = @($entries | ForEach-Object { $_.Key })
-        foreach ($dir in Get-ChildItem $cacheRoot -Directory -ErrorAction SilentlyContinue) {
-            if ($known -notcontains $dir.Name) {
-                $entries += [PSCustomObject]@{
-                    Key       = $dir.Name
-                    Package   = $null
-                    Version   = $null
-                    Arch      = $null
-                    Installed = $null
-                    Path      = $dir.FullName
-                }
+        foreach ($dir in Get-ChildItem -LiteralPath $cacheRoot -Directory -Force -ErrorAction SilentlyContinue) {
+            if ($known -contains $dir.Name) { continue }
+            $pkg = Get-RootOwnPackage -RootKey $dir.Name -RootPath $dir.FullName -IndexPackage $null
+            $meta = if ($pkg) { Get-CacheRootMetadata -Root $dir.FullName -Package $pkg } else { $null }
+            $entries += [PSCustomObject]@{
+                Key       = $dir.Name
+                Package   = $pkg
+                Version   = $(if ($meta) { $meta.Version } else { $null })
+                Arch      = $(if ($meta) { $meta.Arch } else { $null })
+                Installed = $(if ($meta) { $meta.Installed } else { $null })
+                Indexed   = $false
+                Path      = $dir.FullName
             }
         }
     }
@@ -2302,8 +2514,11 @@ function Get-CacheEntries {
 
 function Get-CacheDirSize {
     param([string]$Path)
-    if (-not (Test-Path $Path)) { return 0 }
-    $sum = (Get-ChildItem $Path -Recurse -File -ErrorAction SilentlyContinue |
+    if (-not (Test-Path -LiteralPath $Path)) { return 0 }
+    # -Recurse follows junctions, which would count the reused dependencies in
+    # the real Scoop (and the shared persist/cache roots) as part of the cache.
+    $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
         Measure-Object -Property Length -Sum).Sum
     if (-not $sum) { return 0 }
     return $sum
@@ -2317,15 +2532,17 @@ function Invoke-Cached {
 
     $rows = @()
     foreach ($en in $entries) {
-        $exists = Test-Path $en.Path
+        $exists = Test-Path -LiteralPath $en.Path
         $installed = $false
         if ($exists -and $en.Package) {
             $installed = Test-PackageInstalled -PkgDir (Join-Path (Join-Path $en.Path 'apps') $en.Package)
         }
+        # 'unindexed' = usable root that index.json does not know about;
+        # 'incomplete' = residue the next run will reinstall over.
         $status = if (-not $exists) { 'missing' }
-                  elseif (-not $en.Package) { 'unindexed' }
-                  elseif ($installed) { 'cached' }
-                  else { 'incomplete' }
+                  elseif (-not $installed) { 'incomplete' }
+                  elseif (-not $en.Indexed) { 'unindexed' }
+                  else { 'cached' }
         $installedStr = '?'
         if ($en.Installed) {
             try { $installedStr = ([datetime]$en.Installed).ToString('yyyy-MM-dd') }
@@ -2379,129 +2596,216 @@ function Invoke-Cached {
 function Verify-Cache {
     param([bool]$Fix)
 
+    # The roots on disk are the source of truth; index.json is derived metadata
+    # that can be rebuilt from them. Verify therefore walks the disk (not just
+    # the index) and reports:
+    #   FAIL  root gone, package incomplete/missing (failed install) or broken
+    #         junction                 -> --fix removes the root
+    #   ADOPT usable root absent from index.json or with stale metadata
+    #                                  -> --fix re-indexes it from disk
+    #   DUPE  two roots for the same package+version (older keys kept the
+    #         package's on-disk casing) -> --fix keeps the newest
     $idxPath = Join-Path $SCOOPX_DATA 'index.json'
-    if (-not (Test-Path $idxPath)) { Write-Host "No cache index found."; return }
 
-    $idx = Get-Content $idxPath -Raw | ConvertFrom-Json
-    if (-not $idx.entries -or -not $idx.entries.PSObject.Properties.Name) { Write-Host "Cache index is empty."; return }
+    $entries = @(Get-CacheEntries)
+    if ($entries.Count -eq 0) { Write-Host "No cache found."; return }
 
-    $broken = @()
-    $total = 0
+    $idx = $null
+    if (Test-Path -LiteralPath $idxPath) {
+        try { $idx = Get-Content -LiteralPath $idxPath -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $idx = $null }
+    }
+    if (-not $idx) { $idx = [PSCustomObject]@{ version = 1; entries = [PSCustomObject]@{} } }
+    if (-not $idx.entries) { $idx | Add-Member -NotePropertyName entries -NotePropertyValue ([PSCustomObject]@{}) -Force }
 
-    foreach ($key in $idx.entries.PSObject.Properties.Name) {
-        $e = $idx.entries.$key
-        $cp = Join-Path $SCOOPX_DATA "cache\$key"
-        $pkg = if ($e.package) { $e.package } else { $key }
+    $broken = @(); $adopt = @(); $healthy = @(); $total = 0
+    foreach ($en in $entries) {
+        $key = $en.Key
+        $cp = $en.Path
         $issues = @()
+        $notes = @()
         $total++
 
-        # 1. Cache directory existence
-        if (-not (Test-Path $cp)) {
-            $issues += "cache dir missing"
-        } else {
-            # 2. Junction targets (apps, persist, buckets, cache)
-            foreach ($sub in @('apps', 'persist', 'cache')) {
-                $subPath = Join-Path $cp $sub
-                if (Test-Path $subPath) {
-                    $item = Get-Item $subPath -Force
-                    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                        $target = @($item.Target)[0]
-                        if (-not $target -or -not (Test-Path -LiteralPath $target)) {
-                            $issues += "$sub junction broken -> $target"
-                        }
-                    }
-                }
-            }
-
-            # 3. Manifest: <buckets>\<bucket>\bucket\<pkg>.json (PowerShell does not
-            # recurse into the buckets junctions, so look inside them explicitly),
-            # falling back to the manifest scoop saved next to the app.
-            $manifest = $null
-            $bucketsDir = Join-Path $cp 'buckets'
-            if (Test-Path $bucketsDir) {
-                foreach ($b in (Get-ChildItem $bucketsDir -Directory -Force -ErrorAction SilentlyContinue)) {
-                    $hit = Get-ChildItem (Join-Path $b.FullName 'bucket') -Filter "$pkg.json" -File -Force -ErrorAction SilentlyContinue |
-                        Select-Object -First 1
-                    if ($hit) { $manifest = $hit; break }
-                }
-            }
-            if (-not $manifest) {
-                $appManifest = Join-Path (Join-Path (Join-Path $cp 'apps') $pkg) 'current\manifest.json'
-                if (Test-Path $appManifest) { $manifest = Get-Item $appManifest -Force }
-            }
-            if (-not $manifest) {
-                $issues += "manifest missing"
+        $appsDir = Join-Path $cp 'apps'
+        $appsItems = @()
+        if (Test-Path -LiteralPath $appsDir) {
+            $appsItem = Get-Item -LiteralPath $appsDir -Force
+            if ($appsItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $issues += "apps is a junction into the real Scoop (must be a plain directory)"
             } else {
-                try { Get-Content $manifest.FullName -Raw | ConvertFrom-Json | Out-Null }
-                catch { $issues += "manifest corrupt: $($_.Exception.Message)" }
+                $appsItems = @(Get-ChildItem -LiteralPath $appsDir -Directory -Force -ErrorAction SilentlyContinue)
             }
+        }
+        # A root may hold more than one real directory: older installs unpacked
+        # Scoop's helpers (7zip/lessmsi/innounp/dark) next to the package, so
+        # `apps\` alone is ambiguous. Get-RootOwnPackage prefers the name that
+        # reproduces the root's key, then the indexed one, then a non-helper.
+        $ownPkgs = @($appsItems | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+        $pkg = Get-RootOwnPackage -RootKey $key -RootPath $cp -IndexPackage $en.Package
 
-            # 4. current junction
-            $pkgDir = Join-Path (Join-Path $cp 'apps') $pkg
-            if (Test-Path $pkgDir) {
-                $current = Join-Path $pkgDir 'current'
-                if (Test-Path $current) {
-                    $item = Get-Item $current -Force
-                    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                        $target = @($item.Target)[0]
-                        if (-not $target -or -not (Test-Path -LiteralPath $target)) {
-                            $issues += "current junction broken -> $target"
-                        }
-                    }
-                } else {
-                    $verDir = Get-ChildItem $pkgDir -Directory | Where-Object { $_.Name -ne 'current' } | Select-Object -First 1
-                    if ($verDir) { $issues += "current link missing" }
+        if (-not (Test-Path -LiteralPath $cp)) {
+            $issues += "cache dir missing (index entry without a directory)"
+        } else {
+            # 1. Top-level persist/cache junctions must resolve.
+            foreach ($sub in @('persist', 'cache')) {
+                $subPath = Join-Path $cp $sub
+                if (-not (Test-Path -LiteralPath $subPath)) { continue }
+                $subItem = Get-Item -LiteralPath $subPath -Force
+                if ($subItem.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    $subTarget = @($subItem.Target)[0]
+                    if (-not $subTarget -or -not (Test-Path -LiteralPath $subTarget)) { $issues += "$sub junction broken -> $subTarget" }
                 }
             }
 
-            # Reused dependencies live in apps\ as junctions into the real
-            # Scoop (--deps real/scoopx). If that package is later uninstalled
-            # or upgraded away the junction dangles and the app breaks.
-            foreach ($dep in (Get-ChildItem (Join-Path $cp 'apps') -Directory -Force -ErrorAction SilentlyContinue)) {
-                if ($dep.Name -ieq $pkg) { continue }
+            # 2. Reused dependencies (--deps real/scoopx) are junctions in apps\
+            #    pointing at the real Scoop; they dangle if it was uninstalled.
+            foreach ($dep in $appsItems) {
                 if (-not ($dep.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                if ($pkg -and ($dep.Name -ieq $pkg)) { continue }
                 $depTarget = @($dep.Target)[0]
-                if ($depTarget -and -not (Test-Path -LiteralPath $depTarget)) {
-                    $issues += "reused dependency '$($dep.Name)' dangles -> $depTarget"
+                if ($depTarget -and -not (Test-Path -LiteralPath $depTarget)) { $issues += "reused dependency '$($dep.Name)' dangles -> $depTarget" }
+            }
+
+            # 3. The package itself: an empty `current` is failed-install residue,
+            #    exactly the state that made `scoopx XXX` report "Not found".
+            if (-not $pkg) {
+                $issues += "no package directory in apps\ (residue of a failed install)"
+            } elseif (-not @($ownPkgs | Where-Object { $_.Name -ieq $pkg })) {
+                $issues += "package '$pkg' missing from apps\ (only reused dependency links)"
+            } elseif (-not (Test-PackageInstalled -PkgDir (Join-Path $appsDir $pkg))) {
+                $issues += "package '$pkg' is incomplete (empty current / no files) - failed install residue"
+            } else {
+                # Manifest: <buckets>\<bucket>\bucket\<pkg>.json (PowerShell does not
+                # recurse into the buckets junctions, so look inside them explicitly),
+                # falling back to the manifest scoop saved next to the app.
+                $manifest = $null
+                $bucketsDir = Join-Path $cp 'buckets'
+                if (Test-Path -LiteralPath $bucketsDir) {
+                    foreach ($b in (Get-ChildItem -LiteralPath $bucketsDir -Directory -Force -ErrorAction SilentlyContinue)) {
+                        $hit = Get-ChildItem (Join-Path $b.FullName 'bucket') -Filter "$pkg.json" -File -Force -ErrorAction SilentlyContinue |
+                            Select-Object -First 1
+                        if ($hit) { $manifest = $hit; break }
+                    }
+                }
+                if (-not $manifest) {
+                    $appManifest = Join-Path (Join-Path (Join-Path $cp 'apps') $pkg) 'current\manifest.json'
+                    if (Test-Path -LiteralPath $appManifest) { $manifest = Get-Item -LiteralPath $appManifest -Force }
+                }
+                if (-not $manifest) {
+                    # Not fatal: minifests are copied for info only. Missing
+                    # means the buckets junction is gone; bins still resolve by
+                    # name under current\. Deleting a working install over this
+                    # would be worse than leaving it alone.
+                    $notes += "manifest missing (buckets junction gone; bins resolve by file name)"
+                } else {
+                    try { Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json | Out-Null }
+                    catch { $issues += "manifest corrupt: $($_.Exception.Message)" }
                 }
             }
 
-            # 5. env_add.json parseable
+            # 4. env_add.json parseable
             $envAdd = Join-Path $cp 'env_add.json'
-            if (Test-Path $envAdd) {
-                try { Get-Content $envAdd -Raw | ConvertFrom-Json | Out-Null }
+            if (Test-Path -LiteralPath $envAdd) {
+                try { Get-Content -LiteralPath $envAdd -Raw | ConvertFrom-Json | Out-Null }
                 catch { $issues += "env_add.json corrupt" }
             }
         }
 
-        $verStr = if ($e.version) { $e.version } else { '?' }
-        if ($issues.Count -eq 0) {
-            Write-Host "  OK   $pkg $verStr [$key]"
+        if ($issues.Count -gt 0) {
+            $verStr = $(if ($en.Version) { $en.Version } else { '?' })
+            $label = $(if ($pkg) { $pkg } elseif ($en.Package) { $en.Package } else { '?' })
+            Write-Host "  FAIL  $label $verStr [$key]" -ForegroundColor Red
+            foreach ($i in $issues) { Write-Host "        - $i" -ForegroundColor Yellow }
+            $broken += @{ Key = $key; Path = $cp; Package = $pkg; Issues = $issues }
         } else {
-            Write-Host "  FAIL $pkg $verStr [$key]" -ForegroundColor Red
-            foreach ($i in $issues) { Write-Host "       - $i" -ForegroundColor Yellow }
-            $broken += @{ Key = $key; Entry = $e; Issues = $issues }
-        }
-    }
-
-    Write-Host "`nResult: $total checked, $($broken.Count) broken"
-
-    if ($Fix -and $broken.Count -gt 0) {
-        Write-Host "`nFixing..."
-        foreach ($b in $broken) {
-            $cp = Join-Path $SCOOPX_DATA "cache\$($b.Key)"
-            if (Test-Path $cp) {
-                Remove-Item $cp -Recurse -Force -ErrorAction SilentlyContinue
-                if (Test-Path $cp) { cmd /c rmdir /s /q $cp 2>$null }
-                Write-Host "  Removed: $($cp)"
+            $meta = Get-CacheRootMetadata -Root $cp -Package $pkg
+            $rec = @{ Key = $key; Path = $cp; Package = $pkg; Meta = $meta; Indexed = $en.Indexed }
+            $healthy += $rec
+            # Any disagreement between the derived metadata and the disk counts as
+            # stale: an unindexed root, a missing or different version/arch, or a
+            # package name that no longer matches the directory.
+            $stale = (-not $en.Indexed) -or
+                ($en.Version -cne $meta.Version) -or
+                ($en.Arch -cne $meta.Arch) -or
+                ($en.Package -cne $meta.Package)
+            if ($stale) {
+                # Show why: the index says something other than the disk does.
+                $was = @()
+                if (-not $en.Indexed) { $was += 'not in index.json' }
+                else {
+                    if ($en.Package -cne $meta.Package) { $was += "package=$($en.Package)" }
+                    if ($en.Version -cne $meta.Version) { $was += "version=$($en.Version)" }
+                    if ($en.Arch -cne $meta.Arch) { $was += "arch=$($en.Arch)" }
+                }
+                Write-Host "  ADOPT $pkg $($meta.Version) $($meta.Arch) [$key]  (index: $($was -join ', '))" -ForegroundColor Cyan
+                $adopt += $rec
+            } else {
+                Write-Host "  OK    $pkg $verStr [$key]"
             }
-            $idx.entries.PSObject.Properties.Remove($b.Key)
+            foreach ($n in $notes) { Write-Host "        - $n" -ForegroundColor Yellow }
         }
-        $idx | ConvertTo-Json -Depth 5 | Set-Content $idxPath -Encoding UTF8
-        Write-Host "Fixed $($broken.Count) entries. Index updated."
-    } elseif ($broken.Count -gt 0) {
-        Write-Host "`nRun 'scoopx cache verify --fix' to remove broken entries."
     }
+
+    # Duplicate roots: the key ignores the version and older keys kept the
+    # package's on-disk casing, so `aria2` and `Aria2` can own two roots holding
+    # the same files. Keep the newest.
+    $groups = @{}
+    foreach ($rec in $healthy) {
+        if (-not $rec.Package) { continue }
+        $g = $rec.Package.ToLowerInvariant() + '/' + $rec.Meta.Version + '/' + $rec.Meta.Arch
+        if (-not $groups.ContainsKey($g)) { $groups[$g] = @() }
+        $groups[$g] = @($groups[$g]) + $rec
+    }
+    $dupes = @()
+    foreach ($g in @($groups.Keys)) {
+        $recs = @($groups[$g])
+        if ($recs.Count -lt 2) { continue }
+        $sorted = @($recs | Sort-Object {
+            if ($_.Meta.Installed) { [datetime]$_.Meta.Installed } else { (Get-Item -LiteralPath $_.Path -Force).LastWriteTime }
+        } -Descending)
+        $keep = $sorted[0]
+        for ($n = 1; $n -lt $sorted.Count; $n++) {
+            $dup = $sorted[$n]
+            Write-Host "  DUPE  $($dup.Package) [$($dup.Key)] duplicate of [$($keep.Key)]" -ForegroundColor Yellow
+            $dupes += @{ Key = $dup.Key; Path = $dup.Path; Package = $dup.Package; Issues = @("duplicate of [$($keep.Key)]") }
+        }
+    }
+
+    $removable = @($broken) + @($dupes)
+    Write-Host ""
+    Write-Host ("Result: {0} checked, {1} broken, {2} to adopt, {3} duplicate" -f $total, $broken.Count, $adopt.Count, $dupes.Count)
+
+    if (-not $Fix) {
+        if ($removable.Count -gt 0 -or $adopt.Count -gt 0) {
+            Write-Host "Run 'scoopx cache verify --fix' to remove broken roots and re-index usable ones."
+        }
+        return
+    }
+    if ($removable.Count -eq 0 -and $adopt.Count -eq 0) { Write-Host "Nothing to fix."; return }
+
+    Write-Host "`nFixing..."
+    $removed = @{}
+    foreach ($r in $removable) {
+        if (Test-Path -LiteralPath $r.Path) { Remove-CacheRoot -Path $r.Path }
+        if ($idx.entries.PSObject.Properties[$r.Key]) { $idx.entries.PSObject.Properties.Remove($r.Key) }
+        $removed[$r.Key] = $true
+        $label = if ($r.Package) { $r.Package } else { '?' }
+        Write-Host "  Removed:     $($r.Key)  $label"
+    }
+    foreach ($a in $adopt) {
+        if ($removed.ContainsKey($a.Key)) { continue }
+        $entry = [ordered]@{
+            package   = $a.Meta.Package
+            version   = $a.Meta.Version
+            arch      = $a.Meta.Arch
+            installed = $a.Meta.Installed
+        }
+        if ($a.Meta.Bucket) { $entry.bucket = $a.Meta.Bucket }
+        $idx.entries | Add-Member -NotePropertyName $a.Key -NotePropertyValue $entry -Force
+        Write-Host "  Re-indexed:  $($a.Key)  $($a.Meta.Package) $($a.Meta.Version) $($a.Meta.Arch)"
+    }
+    $idx.version = 1
+    $idx | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8
+    Write-Host "Fixed: $($removable.Count) removed, $($adopt.Count) re-indexed."
 }
 
 function Invoke-Cache {
@@ -2513,68 +2817,87 @@ function Invoke-Cache {
 
     if (-not $Subcommand -or $Subcommand -eq 'info') {
         Write-Host "Scoopx Cache:`n  Data dir: $SCOOPX_DATA`n"
-        if (-not (Test-Path $idxPath)) { Write-Host "  (no cache)"; return }
+        # Same view as `cached`: disk roots plus index.json, so `info` never
+        # hides a root that `scoopx <pkg>` would happily reuse.
+        $entries = @(Get-CacheEntries)
+        if ($entries.Count -eq 0) { Write-Host "  (no cache)"; return }
 
-        $idx = Get-Content $idxPath -Raw | ConvertFrom-Json
         $totalSize = 0; $count = 0
-        if ($idx.entries) {
-            foreach ($k in $idx.entries.PSObject.Properties.Name) {
-                $e = $idx.entries.$k
-                $cp = Join-Path $SCOOPX_DATA "cache\$k"
-                $exists = Test-Path $cp
-                $size = if ($exists) { (Get-ChildItem $cp -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum } else { 0 }
-                $totalSize += $size; $count++
-                $status = if ($exists) { 'cached' } else { 'missing' }
-                $verStr = if ($e.version) { $e.version } else { '?' }
-                $archStr = if ($e.arch) { $e.arch } else { '?' }
-                Write-Host "  $($e.package) $verStr $archStr  $([math]::Round($size/1MB,1)) MB  [$status]"
+        foreach ($en in ($entries | Sort-Object Package, Version, Arch)) {
+            $exists = Test-Path -LiteralPath $en.Path
+            $installed = $false
+            if ($exists -and $en.Package) {
+                $installed = Test-PackageInstalled -PkgDir (Join-Path (Join-Path $en.Path 'apps') $en.Package)
             }
+            $status = if (-not $exists) { 'missing' }
+                      elseif (-not $installed) { 'incomplete' }
+                      elseif (-not $en.Indexed) { 'unindexed' }
+                      else { 'cached' }
+            $size = if ($exists) { Get-CacheDirSize -Path $en.Path } else { 0 }
+            $totalSize += $size; $count++
+            $pkgStr = if ($en.Package) { $en.Package } else { '?' }
+            $verStr = if ($en.Version) { $en.Version } else { '?' }
+            $archStr = if ($en.Arch) { $en.Arch } else { '?' }
+            Write-Host "  $pkgStr $verStr $archStr  $([math]::Round($size/1MB,1)) MB  [$status]  $($en.Key)"
         }
-        if ($count -eq 0) { Write-Host "  (no cache)" }
         Write-Host "`nTotal: $count entries, $([math]::Round($totalSize/1MB,1)) MB"
     }
     elseif ($Subcommand -eq 'purge') {
-        if (-not (Test-Path $idxPath)) { Write-Host "No cache found."; return }
-        $idx = Get-Content $idxPath -Raw | ConvertFrom-Json
+        $cacheDir = Join-Path $SCOOPX_DATA 'cache'
+        if (-not (Test-Path -LiteralPath $cacheDir)) { Write-Host "No cache found."; return }
 
         if ($Target) {
-            $matched = @()
-            foreach ($k in $idx.entries.PSObject.Properties.Name) {
-                $e = $idx.entries.$k
-                if ($e.package -eq $Target -or $k -eq $Target) {
-                    $matched += @{ Key = $k; Entry = $e }
-                }
+            # Match index entries AND roots on disk. index.json only lists
+            # successful installs, so a failed install must still be purgeable.
+            $keys = @()
+            if (Test-Path -LiteralPath $idxPath) {
+                try {
+                    $idx = Get-Content -LiteralPath $idxPath -Raw | ConvertFrom-Json
+                    foreach ($k in @($idx.entries.PSObject.Properties.Name)) {
+                        $e = $idx.entries.$k
+                        if (($k -ieq $Target) -or ($e.package -and ($e.package -ieq $Target))) { $keys += $k }
+                    }
+                } catch { $idx = $null }
             }
-            if ($matched.Count -eq 0) { Write-Host "Package '$Target' not found in cache."; exit 1 }
+            foreach ($k in (Find-CacheRootsForPackage -Package $Target)) {
+                if ($keys -notcontains $k) { $keys += $k }
+            }
+            if ($keys.Count -eq 0) { Write-Host "Package '$Target' not found in cache."; exit 1 }
 
-            foreach ($m in $matched) {
-                $cp = Join-Path $SCOOPX_DATA "cache\$($m.Key)"
-                $verStr = if ($m.Entry.version) { $m.Entry.version } else { '?' }
-                if (Test-Path $cp) {
-                    $size = (Get-ChildItem $cp -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-                    Remove-Item $cp -Recurse -Force -ErrorAction SilentlyContinue
-                    if (Test-Path $cp) { cmd /c rmdir /s /q $cp 2>$null }
-                    Write-Host "  Removed $($m.Entry.package) $verStr  ($([math]::Round($size/1MB,1)) MB)"
+            foreach ($k in $keys) {
+                $cp = Join-Path $cacheDir $k
+                if (Test-Path -LiteralPath $cp) {
+                    $size = Get-CacheDirSize -Path $cp
+                    Remove-CacheRoot -Path $cp
+                    if (Test-Path -LiteralPath $cp) {
+                        Write-Host "  Could not remove $k ($cp)" -ForegroundColor Red
+                        continue
+                    }
+                    Write-Host "  Removed $Target ($k)  ($([math]::Round($size/1MB,1)) MB)"
                 } else {
-                    Write-Host "  $($m.Entry.package) $verStr  (already missing)"
+                    Write-Host "  $k ($Target)  (already missing)"
                 }
-                $idx.entries.PSObject.Properties.Remove($m.Key)
+                if ($idx -and $idx.entries.PSObject.Properties[$k]) {
+                    $idx.entries.PSObject.Properties.Remove($k)
+                }
             }
-            $idx | ConvertTo-Json -Depth 5 | Set-Content $idxPath -Encoding UTF8
+            if ($idx) { $idx | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8 }
         } else {
             Write-Host "Purging scoopx cache..."
-            $cacheDir = Join-Path $SCOOPX_DATA 'cache'
             $totalSize = 0; $count = 0
-            if (Test-Path $cacheDir) {
-                Get-ChildItem $cacheDir -Directory | ForEach-Object {
-                    $size = (Get-ChildItem $_.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-                    $totalSize += $size; $count++
-                    Write-Host "  $($_.Name)  ($([math]::Round($size/1MB,1)) MB)"
-                    Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-                    if (Test-Path $_.FullName) { cmd /c rmdir /s /q $_.FullName 2>$null }
+            foreach ($dir in @(Get-ChildItem -LiteralPath $cacheDir -Directory -Force -ErrorAction SilentlyContinue)) {
+                $size = Get-CacheDirSize -Path $dir.FullName
+                $totalSize += $size; $count++
+                Write-Host "  $($dir.Name)  ($([math]::Round($size/1MB,1)) MB)"
+                # Remove-CacheRoot unlinks the junctions into the real Scoop first,
+                # so a purge can never delete the real persist/ or the reused
+                # dependency copies living in the real apps\.
+                Remove-CacheRoot -Path $dir.FullName
+                if (Test-Path -LiteralPath $dir.FullName) {
+                    Write-Host "  Could not remove $($dir.Name)" -ForegroundColor Red
                 }
             }
-            @{ version = 1; entries = @{} } | ConvertTo-Json -Depth 5 | Set-Content $idxPath -Encoding UTF8
+            @{ version = 1; entries = @{} } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8
             Write-Host "Purged $count entries ($([math]::Round($totalSize/1MB,1)) MB freed)"
         }
     }

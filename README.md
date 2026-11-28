@@ -85,8 +85,8 @@ scoopx cache [info|list|purge|verify] [package]
 | `cache info` | Show cache usage summary. |
 | `cache list [pkg]` | List cached applications and disk usage; `--json` for scripts. |
 | `cache purge` | Remove the whole cache. |
-| `cache purge <pkg>` | Remove one package from the cache. |
-| `cache verify [--fix]` | Check cache integrity; `--fix` deletes broken entries. |
+| `cache purge <pkg>` | Remove one package from the cache (matched in the index or on disk). |
+| `cache verify [--fix]` | Check cache integrity; `--fix` removes broken roots and re-indexes usable ones. |
 | `help [command]` | Show help for a command. |
 
 ### Options
@@ -202,8 +202,10 @@ scoopx cache purge
 - Location: `%LOCALAPPDATA%\scoopx\cache\<hash>`
 - Index: `%LOCALAPPDATA%\scoopx\index.json`
 - `--isolated` and `--no-cache` bypass the cache for one run.
-- `cached` (alias `cache list`) prints package, version, arch, size, status and install date; `--json` returns the same data as JSON. Directories without an index entry are reported as `unindexed`.
-- `cache verify` checks directories, junctions (`apps`, `persist`, `cache`, `current`), manifests and `env_add.json`; `--fix` removes broken entries. It also reports a reused dependency junction whose target has gone (e.g. you uninstalled that package from your real Scoop).
+- **The cache root on disk is the source of truth; `index.json` is derived metadata.** A root is a cache hit only when `apps\<pkg>` really holds files — an empty `current` left by a failed install is residue, so the next run reinstalls instead of failing with `Not found: <exe>`.
+- `cached` (alias `cache list`) prints package, version, arch, size, status and install date; `--json` returns the same data as JSON. Statuses: `cached`, `unindexed` (usable root missing from the index), `incomplete` (residue), `missing` (index entry without a directory).
+- `cache verify` walks the disk, not just the index, and compares the two: it reports `OK` / `ADOPT` (the index disagrees with the disk — root unindexed, or a different `package`/`version`/`arch`) / `FAIL` (root gone, package incomplete, broken junction, dangling reused dependency) / `DUPE` (two roots for the same package+version). `--fix` removes `FAIL`+`DUPE` roots and rewrites `index.json` from the disk for every `ADOPT` root. Root deletion unlinks the junctions into the real Scoop first, so `persist`, the download cache and reused dependency copies are never deleted through them.
+- `cache purge <pkg>` matches the index and the roots on disk (case-insensitive), so residue from a failed install — which the index never recorded — can be removed too.
 - `links` audits the shortcuts scoopx owns under `%LOCALAPPDATA%\scoopx\shortcuts`: targets that no longer exist (`dead`), targets that work but sit in another package's cache root (`drift`), and links still visible in the real Start Menu/Desktop (`stray`, needs `--system`). `links fix` rewrites the target to the package's own cache root, relocates dead targets when the same file exists elsewhere, and moves stray links into the store. Every change is appended to `%LOCALAPPDATA%\scoopx\links-fix.tsv`.
 
 See [docs/scoopx.md](docs/scoopx.md) for the full design write-up.

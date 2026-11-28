@@ -221,8 +221,29 @@ Consequences worth knowing:
       └─ shortcuts\               # shortcuts Scoop/installers wanted to add
 ```
 
-`index.json` is a convenience catalogue; `cached`/`cache verify` also report
-directories that exist without an index entry, so a lost index is not fatal.
+`index.json` is a **derived** catalogue, never the authority. What decides whether
+a run is a cache hit, whether a root can be purged, and whether an entry is
+healthy is the root on disk: a root counts only when `apps\<pkg>` really holds
+files (an empty `current` left by a failed install is residue, not a hit).
+`index.json` is rebuilt from the disk whenever it disagrees:
+
+- `cache verify` walks the disk (not the index) and diffs the two, printing one of
+  `OK` / `ADOPT` (the index disagrees: root unindexed, or a different
+  `package`/`version`/`arch` — the line shows what the index claims) /
+  `FAIL` (root gone, package incomplete, broken junction) / `DUPE` (two roots for
+  the same package+version — older keys kept the package's on-disk casing, so
+  `aria2` and `Aria2` could each own one).
+- `cache verify --fix` removes `FAIL`/`DUPE` roots and rewrites `index.json` from
+  the disk for every `ADOPT` root, so the two agree again; `FAIL` also covers
+  roots left behind by a failed install, which used to be invisible to both
+  `cache purge` and the index. A missing manifest is only a note (bins still
+  resolve by name), never a reason to delete a working root.
+- `cache purge <pkg>` matches index entries *and* roots on disk (case-insensitive),
+  so a residue root is removable even though it was never recorded.
+- A cache hit with an unindexed root writes the metadata back on the spot, so
+  `cached`/`cache info` never hide a root that `scoopx <pkg>` would reuse.
+- The cache key lower-cases the package name, so `scoopx Aria2` and `scoopx aria2`
+  share one root (`cache verify` collapses roots made before that fix).
 
 ---
 
@@ -243,8 +264,8 @@ directories that exist without an index entry, so a lost index is not fatal.
 | `scoopx hasbin [--from <pkg>] [bin]` | Test whether a binary/package exists; exit code only. |
 | `scoopx cached [filter] [--json]` | List cached applications (alias: `cache list`). |
 | `scoopx cache info` | Cache usage summary. |
-| `scoopx cache purge [pkg]` | Remove all cached packages, or one package. |
-| `scoopx cache verify [--fix]` | Validate cache directories, junctions, manifests, `env_add.json`. |
+| `scoopx cache purge [pkg]` | Remove all cached packages, or one package (matched in the index and on disk). |
+| `scoopx cache verify [--fix]` | Validate cache roots against the disk; `--fix` removes broken roots and re-indexes usable ones. |
 | `scoopx help [command]` | Built-in help. |
 
 ### 3.2 Options
