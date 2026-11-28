@@ -19,6 +19,7 @@ scoopx mdcat@2.7.0 README.md
 - **Single-bin packages just run** — `scoopx aria2` runs `aria2c` without asking; only ambiguous packages show a picker.
 - **Inspection helpers** — `shortcut`, `binpath`, `listbin` and `hasbin` let you discover binaries and use them from scripts.
 - **Cache maintenance** — `cache [list]`, `cache purge`, `cache verify [--fix]`.
+- **Safe under failures and concurrency** — a failed install is rolled back (shortcuts, env vars, `PATH` and a cache root it created), and the writes that touch shared state serialise on one lock.
 - **Single file** — one `.bat` with embedded PowerShell, no dependencies, no install step.
 
 ## Requirements
@@ -202,6 +203,8 @@ scoopx cache purge
 - `cache list` (or bare `cache`) prints package, version, arch, size, status, install date and cache key; `--json` returns the same data as JSON. Statuses: `cached`, `unindexed` (usable root missing from the index), `incomplete` (residue), `missing` (index entry without a directory).
 - `cache verify` walks the disk, not just the index, and compares the two: it reports `OK` / `ADOPT` (the index disagrees with the disk — root unindexed, or a different `package`/`version`/`arch`) / `FAIL` (root gone, package incomplete, broken junction, dangling reused dependency) / `DUPE` (two roots for the same package+version). `--fix` removes `FAIL`+`DUPE` roots and rewrites `index.json` from the disk for every `ADOPT` root. Root deletion unlinks the junctions into the real Scoop first, so `persist`, the download cache and reused dependency copies are never deleted through them.
 - `cache purge <pkg>` matches the index and the roots on disk (case-insensitive), so residue from a failed install — which the index never recorded — can be removed too.
+- A failed or interrupted install is rolled back: Start Menu/Desktop shortcuts are removed (overwritten ones restored), `HKCU\Environment` and machine `PATH` are reverted, temp files deleted, and the cache root is deleted **if this run created it** (`--keep` skips that so you can inspect the failure). The rollback runs from a `finally`, so it also covers exceptions thrown mid-install.
+- Installs, `cache purge`, `cache verify --fix` and `links fix` take a global lock (`Local\scoopx-<slug>`), because they all rewrite the same Start Menu folders, `HKCU\Environment` and `index.json`. Read-only commands (`cache list`, `binpath`, `hasbin`) never lock.
 - `links` audits the shortcuts scoopx owns under `%LOCALAPPDATA%\scoopx\shortcuts`: targets that no longer exist (`dead`), targets that work but sit in another package's cache root (`drift`), and links still visible in the real Start Menu/Desktop (`stray`, needs `--system`). `links fix` rewrites the target to the package's own cache root, relocates dead targets when the same file exists elsewhere, and moves stray links into the store. Every change is appended to `%LOCALAPPDATA%\scoopx\links-fix.tsv`.
 
 See [docs/scoopx.md](docs/scoopx.md) for the full design write-up.

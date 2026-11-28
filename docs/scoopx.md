@@ -139,8 +139,44 @@ install and compares afterwards:
 | User/Machine `PATH` | Compared before/after and restored if scoop modified it. |
 | Persistent scoop state | `SCOOP`, `SCOOP_CACHE`, `SCOOP_CACHE_DIR` are process-scoped and restored in a `finally` block. |
 
-Both layers run inside `finally` blocks, so a failed or cancelled install cannot
-leave shortcuts or env changes behind either.
+Both layers run inside the same `finally`, so a failed or cancelled install
+cannot leave shortcuts or env changes behind either.
+
+> A failed install is a transaction that is rolled back, not just a run that
+> stopped. `Install-Package` opens an install journal before it does any work
+> and marks it complete only at the very end; the `finally` runs
+> `Rollback-InstallJournal` for everything else, including exceptions in the
+> middle of the function. The journal undoes, in reverse order: the process
+> environment, `HKCU\Environment` and machine `PATH`, the "Scoop Apps" folder
+> (`Redirect-ScoopAppsFolder` is crash-safe: a leftover `*.scoopx-backup-<id>`
+> is restored rather than deleted, and the id keeps two runs from colliding),
+> shortcuts (menus cleaned, overwritten links restored from the snapshot),
+> temporary files, and finally the cache root — but only one this run
+> created. `--keep` skips that last step so the failure can be inspected.
+
+### 2.4c Concurrency
+
+Runs overlap in practice (a shell spawning two `scoopx` at once, or `cache
+verify --fix` while a background install is running), and every write here is
+to shared state: the Start Menu/Desktop folders, `HKCU\Environment`, the
+real download cache and `index.json`. The shortcut snapshot in particular is
+only meaningful if nothing else rewrites the menus while it is taken and
+compared — which is exactly what `Redirect-ScoopAppsFolder` does to the same
+folder. So all of it serialises on one named mutex,
+`Local\scoopx-<slug of %LOCALAPPDATA%>`:
+
+| Operation | Locked |
+|---|---|
+| `Install-Package` (snapshot, redirect, scoop install, restore, index write) | yes, first thing after parsing |
+| `cache purge` (single package and whole cache) | yes |
+| `cache verify --fix` | yes |
+| `links fix` (not `check`, and not `--dry-run`) | yes |
+| `cache list`, `binpath`, `hasbin`, `listbin` (read-only) | no |
+
+The lock is reentrant on the same thread (callers nest), waits up to 120 s and
+throws a clear error instead of corrupting state, and is released on every
+path including an unhandled error or an `exit`. Reads never lock, so a cache
+hit stays instant.
 
 ### 2.4a Shortcut store and link auditing
 
@@ -280,11 +316,11 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `-u`, `--no-update-scoop` | Do not self-update Scoop during install (default on). |
 | `-a`, `--arch <arch>` | Force `64bit`, `32bit` or `arm64`. |
 | `--isolated` | Do not reuse the real `apps`, `persist` or download cache. Implies `--deps none` unless `--deps` is given. |
-| `--keep` | Keep the cache directory after the run (debugging). |
+| `--keep` | Keep the cache directory after the run (debugging). Also stops a failed run from deleting the root it created. |
 | `-q`, `--silent` | Suppress progress output. |
 | `--verbose` | Print cache decisions and install steps. |
 | `--json` | Machine-readable output for `cache` / `binpath` / `links check`. |
-| `--fix` | With `cache verify`: delete broken entries; with `links`: rewrite/relocate broken links. |
+| `--fix` | With `cache verify`: remove broken roots and re-index usable ones; with `links`: rewrite/relocate broken links. |
 | `--dry-run` | With `links fix`: show the plan without changing anything. |
 | `--system` | With `links`: include the real Start Menu and Desktop in the scan. |
 | `-h`, `--help` | Help. |

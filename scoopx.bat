@@ -25,7 +25,9 @@ exit /b %errorlevel%
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.7.0'
+$VERSION = '1.9.0'
+$script:SCOOPX_LOCK_DEPTH = 0
+$script:SCOOPX_LOCK_HELD = 0
 
 # ============================================================================
 # Helper functions (defined first)
@@ -786,7 +788,11 @@ function Get-UserEnvSnapshot {
     # leak a temporary install into the real system.
     $snap = @{}
     try {
-        $key = Get-Item 'HKCU:\Environment' -ErrorAction Stop
+        # Get-Item on HKCU:\Environment hands back a read-only handle, and
+        # Restore-UserEnvFromSnapshot needs to write, so read through
+        # Registry::CurrentUser explicitly.
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)
+        if (-not $key) { return $snap }
         foreach ($name in $key.GetValueNames()) {
             $raw = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             $snap[$name] = [PSCustomObject]@{
@@ -794,6 +800,7 @@ function Get-UserEnvSnapshot {
                 Kind  = $key.GetValueKind($name)
             }
         }
+        $key.Close()
     } catch {}
     return $snap
 }
@@ -804,7 +811,11 @@ function Restore-UserEnvFromSnapshot {
     if (-not $Snapshot) { return 0 }
     $changed = 0
     try {
-        $key = Get-Item 'HKCU:\Environment' -ErrorAction Stop
+        # Must be writable: Get-Item returns a read-only provider handle and
+        # every SetValue/DeleteValue on it throws "Cannot write to the registry
+        # key", which is why leaked env vars used to survive a rollback.
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        if (-not $key) { return 0 }
         $now = @{}
         foreach ($name in $key.GetValueNames()) {
             $now[$name] = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
@@ -823,6 +834,7 @@ function Restore-UserEnvFromSnapshot {
                 if ($VERBOSE) { Write-Host "[verbose] Restored env var: $name" }
             }
         }
+        $key.Close()
     } catch {}
     return $changed
 }
@@ -832,17 +844,48 @@ function Redirect-ScoopAppsFolder {
     # "<Start Menu>\Programs\Scoop Apps" and ignores $env:SCOOP, so during a
     # throwaway install that folder is moved aside and replaced by a junction to
     # <cache>\shortcuts. Scoop therefore writes its .lnk files into the cache
-    # instead of the real Start Menu. Returns state for Restore-ScoopAppsFolder.
+    # instead of the real Start Menu.
+    #
+    # This is the one place scoopx moves a real user artifact out of the way, so
+    # it is written to survive concurrency and crashes:
+    #   - the caller holds Enter-ScoopxLock, so two runs cannot interleave;
+    #   - the backup name carries a per-run id, so one run can never overwrite
+    #     or delete the backup of another;
+    #   - before touching anything it repairs what a crashed run left behind:
+    #     a dangling junction is unlinked and, if the real folder is missing,
+    #     the newest "*.scoopx-backup-*" copy is moved back into place.
     param([string]$CacheDir)
     $state = [PSCustomObject]@{ Folder = $null; Backup = $null; Redirected = $false }
     $folder = Get-ScoopAppsFolder
     if (-not $folder) { return $state }
     $state.Folder = $folder
+    $parent = Split-Path -Parent $folder
+    $leaf = Split-Path -Leaf $folder
 
-    $existed = Test-Path $folder
-    if ($existed) {
-        $backup = "$folder.scoopx-backup"
-        Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    # --- repair whatever a crashed run left behind -------------------------
+    $existing = Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Junction -Path $folder
+        if ($VERBOSE) { Write-Host "[verbose] Removed a leftover Scoop Apps junction" }
+    }
+    $stale = @()
+    if ($parent -and (Test-Path -LiteralPath $parent)) {
+        $stale = @(Get-ChildItem -LiteralPath $parent -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like "$leaf.scoopx-backup-*" } |
+            Sort-Object LastWriteTime -Descending)
+    }
+    if ($stale.Count -gt 0 -and -not (Test-Path -LiteralPath $folder)) {
+        try {
+            Move-Item -LiteralPath $stale[0].FullName -Destination $folder -Force -ErrorAction Stop
+            if ($VERBOSE) { Write-Host "[verbose] Restored a Scoop Apps folder left behind by a crashed run" }
+        } catch {
+            if ($VERBOSE) { Write-Host "[verbose] Could not restore the stale Scoop Apps backup: $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
+    }
+
+    # --- move the real folder aside ---------------------------------------
+    if (Test-Path -LiteralPath $folder) {
+        $backup = "$folder.scoopx-backup-$([guid]::NewGuid().ToString('N').Substring(0,8))"
         try {
             Move-Item -LiteralPath $folder -Destination $backup -Force -ErrorAction Stop
             $state.Backup = $backup
@@ -856,7 +899,7 @@ function Redirect-ScoopAppsFolder {
 
     $target = Join-Path $CacheDir 'shortcuts'
     New-Item -ItemType Directory -Path $target -Force -ErrorAction SilentlyContinue | Out-Null
-    if (-not (Test-Path $folder)) {
+    if (-not (Test-Path -LiteralPath $folder)) {
         try {
             New-Item -ItemType Junction -Path $folder -Target $target -Force -ErrorAction Stop | Out-Null
             $state.Redirected = $true
@@ -867,7 +910,6 @@ function Redirect-ScoopAppsFolder {
     }
     return $state
 }
-
 function Restore-ScoopAppsFolder {
     # Undo Redirect-ScoopAppsFolder: drop the junction (and the shortcuts written
     # through it) and put the real Scoop Apps folder back exactly as it was.
@@ -928,6 +970,41 @@ function Remove-CacheRoot {
     foreach ($lnk in $links) { Remove-Junction -Path $lnk.FullName }
     Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $Path) { cmd /c rmdir /s /q "$Path" 2>$null }
+}
+
+function Enter-ScoopxLock {
+    # One global lock for every write scoopx makes outside its own cache dir:
+    # Start Menu / Desktop shortcuts, persistent env vars, machine PATH, the
+    # derived index.json and the cache roots themselves. Concurrency damage
+    # here is silent (a half-restored "Scoop Apps" folder, two runs purging one
+    # root, a shortcut snapshot taken while another run rewrites the menu), so
+    # everything that touches shared state serialises on one named mutex.
+    # Reentrant on the same thread: callers may nest.
+    param([int]$TimeoutMs = 120000)
+    if (-not $script:SCOOPX_MUTEX) {
+        # Keep only [A-Za-z0-9]: a kernel object name may not contain "\",
+        # "/" or other punctuation, or New-Object Mutex throws
+        # "Could not find a part of the path".
+        $slug = $env:LOCALAPPDATA -replace '[^A-Za-z0-9]', '_'
+        $name = 'Local\scoopx-{0}' -f $slug
+        $script:SCOOPX_MUTEX = New-Object System.Threading.Mutex($false, $name)
+    }
+    $script:SCOOPX_LOCK_DEPTH++
+    if (-not $script:SCOOPX_MUTEX.WaitOne([TimeSpan]::FromMilliseconds($TimeoutMs))) {
+        $script:SCOOPX_LOCK_DEPTH--
+        throw "Another scoopx run holds the cache/shortcut lock (waited $TimeoutMs ms)."
+    }
+    $script:SCOOPX_LOCK_HELD++
+    # Return nothing: a `$true` here would leak into the caller's output stream
+    # (and into Install-Package's return value, which must stay a single path).
+}
+
+function Exit-ScoopxLock {
+    if ($script:SCOOPX_LOCK_DEPTH -gt 0) { $script:SCOOPX_LOCK_DEPTH-- }
+    if ($script:SCOOPX_LOCK_HELD -gt 0) {
+        $script:SCOOPX_LOCK_HELD--
+        try { $script:SCOOPX_MUTEX.ReleaseMutex() } catch { }
+    }
 }
 
 function Find-CacheRootsForPackage {
@@ -1121,10 +1198,16 @@ function Restore-ShortcutsAfterInstall {
                 }
             }
 
-            # New shortcut: get it out of the user's menus.
-            New-Item -ItemType Directory -Path $DestDir -Force -ErrorAction SilentlyContinue | Out-Null
+            # New shortcut: get it out of the user's menus. Without a DestDir
+            # (the root is about to be deleted) it is simply removed.
             $affected++
 
+            if (-not $DestDir) {
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+                if ($VERBOSE) { Write-Host "[verbose] Removed shortcut from real menus: $f" }
+                continue
+            }
+            New-Item -ItemType Directory -Path $DestDir -Force -ErrorAction SilentlyContinue | Out-Null
             $leaf = [IO.Path]::GetFileName($f)
             $dest = Join-Path $DestDir $leaf
             if (Test-Path $dest) {
@@ -1159,6 +1242,108 @@ function Restore-ShortcutsAfterInstall {
     return $affected
 }
 
+# ============================================================================
+# Transactional install: rollback on any failure
+# ============================================================================
+
+function New-InstallJournal {
+    # Everything a temporary install must undo if it does not finish: the
+    # cache root it created, whether the Start Menu folder was moved aside, the
+    # shortcut/env/PATH snapshots and where shortcut backups live. Install-Package
+    # fills it in as it goes and Rollback-InstallJournal replays it in reverse.
+    param(
+        [string]$CacheDir,
+        [bool]$CreatedRoot,
+        [string]$DestDir
+    )
+    return [PSCustomObject]@{
+        CacheDir       = $CacheDir
+        CreatedRoot    = $CreatedRoot
+        KeepRoot       = $false
+        DestDir        = $DestDir
+        ScoopAppsState = $null
+        ShortcutBefore = $null
+        UserEnvBefore  = $null
+        MachinePath    = $null
+        EnvVars        = $null
+        ScoopEnv       = $null
+        OutputFiles    = @()
+        Steps          = @()
+    }
+}
+
+function Rollback-InstallJournal {
+    # Undo a temporary install in reverse order, each step guarded so one
+    # failure cannot skip the rest. Never throws: a rollback that dies half
+    # way would be worse than the failure it is cleaning up.
+    param($Journal)
+    if (-not $Journal) { return }
+
+    # 1. Process environment back to the caller's.
+    if ($Journal.ScoopEnv) {
+        try {
+            $env:SCOOP = $Journal.ScoopEnv.SCOOP
+            $env:SCOOP_CACHE = $Journal.ScoopEnv.CACHE
+            $env:SCOOP_CACHE_DIR = $Journal.ScoopEnv.CACHE_DIR
+            foreach ($k in @($Journal.EnvVars.Keys)) {
+                [Environment]::SetEnvironmentVariable($k, $Journal.EnvVars[$k], 'Process')
+            }
+        } catch {}
+    }
+
+    # 2. Persistent environment (HKCU\Environment) and machine PATH.
+    if ($Journal.UserEnvBefore) {
+        try {
+            $n = Restore-UserEnvFromSnapshot -Snapshot $Journal.UserEnvBefore
+            if ($n -gt 0 -and $VERBOSE) { Write-Host "[verbose] Rollback: restored $n persistent environment value(s)" }
+        } catch {}
+    }
+    if ($null -ne $Journal.MachinePath) {
+        try {
+            $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+            if ($cur -ne $Journal.MachinePath) {
+                [Environment]::SetEnvironmentVariable('Path', $Journal.MachinePath, 'Machine')
+                if ($VERBOSE) { Write-Host "[verbose] Rollback: restored machine PATH" }
+            }
+        } catch {}
+    }
+
+    # 3. The real "Scoop Apps" folder must come back before shortcuts are
+    #    compared, or the junction still hides the user's own shortcuts.
+    if ($Journal.ScoopAppsState) {
+        try { Restore-ScoopAppsFolder -State $Journal.ScoopAppsState } catch {}
+    }
+    if ($Journal.ShortcutBefore) {
+        # Shortcuts the aborted install created are taken out of the menus
+        # either way. They are only parked in the root's `shortcuts` store when
+        # that root survives (it pre-existed); when this run created the root it
+        # is deleted a moment later in step 5, so parking them there would only
+        # produce files that vanish with it.
+        $shortcutDest = if ($Journal.CreatedRoot -and -not $Journal.KeepRoot) { $null } else { $Journal.DestDir }
+        try {
+            $n = Restore-ShortcutsAfterInstall -Before $Journal.ShortcutBefore -DestDir $shortcutDest
+            if ($n -gt 0 -and -not $SILENT) { Write-Host "[scoopx] Rolled back $n Start Menu/Desktop shortcut(s)." }
+        } catch {}
+    }
+    try { Remove-Item -LiteralPath (Join-Path $Journal.CacheDir 'shortcuts-backup') -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+
+    # 4. Temporary files.
+    foreach ($f in @($Journal.OutputFiles)) {
+        try { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } catch {}
+    }
+
+    # 5. The cache root, but only when this run created it: an existing
+    #    root may hold a working install of another version.
+    if ($Journal.CreatedRoot -and $Journal.CacheDir -and -not $Journal.KeepRoot) {
+        try {
+            if (Test-Path -LiteralPath $Journal.CacheDir) {
+                Remove-CacheRoot -Path $Journal.CacheDir
+                if ($VERBOSE) { Write-Host "[verbose] Rollback: removed cache root $($Journal.CacheDir)" }
+            }
+        } catch {}
+    }
+}
+
 function Install-Package {
     param(
         [string]$PkgSpec,
@@ -1166,6 +1351,17 @@ function Install-Package {
     )
 
     if (-not $SILENT) { Write-Host -NoNewline "`r[scoopx] Installing $PkgName temporarily...                                    " }
+    # The whole install is a transaction: the journal and the lock are taken
+    # before any work, so every exit path - scoop erroring out, a download
+    # timeout, a partial unpack, an exception anywhere below - is rolled back
+    # by the finally at the end of this function. The lock comes first because
+    # this run moves Start Menu folders, persistent env vars, index.json and
+    # cache roots, all of which another run may be touching at the same time.
+    $cacheJournal = New-InstallJournal -CacheDir $null -CreatedRoot $false -DestDir $null
+    if ($NO_CLEANUP) { $cacheJournal.KeepRoot = $true }
+    $null = Enter-ScoopxLock
+    $installCompleted = $false
+    try {
 
     # Find real scoop home
     $scoopReal = $null
@@ -1267,9 +1463,16 @@ function Install-Package {
         Write-Host "[verbose] Cache entry exists but package is missing/incomplete: $cachedPkgDir (reinstalling)" -ForegroundColor Yellow
     }
 
-    # Remember whether this run creates the root, so a failed install can remove
-    # it instead of leaving residue the next run mistakes for a cache hit.
+    # Now that the final root and key are known, fill in the journal. Everything
+    # below runs inside the transaction opened at the top of this function.
+    # A root that did not exist when the run started is the only one rollback
+    # may delete: an existing root can hold a working install of its own.
     $cacheDirExisted = Test-Path -LiteralPath $cacheDir
+    $cacheJournal.CacheDir = $cacheDir
+    $cacheJournal.CreatedRoot = -not $cacheDirExisted
+    $cacheJournal.DestDir = Join-Path $cacheDir 'shortcuts'
+
+
 
     # Junction real scoop's apps/persist/cache (unless --isolated)
     $cacheApps = Join-Path $cacheDir 'apps'
@@ -1421,7 +1624,16 @@ function Install-Package {
             $origScoopCacheDir = $env:SCOOP_CACHE_DIR
             $origUserEnv = Get-UserEnvSnapshot
             $origMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+            $cacheJournal.ScoopEnv = [PSCustomObject]@{ SCOOP = $origScoop; CACHE = $origScoopCache; CACHE_DIR = $origScoopCacheDir }
+            $cacheJournal.EnvVars = @{}
+            foreach ($k in @((Get-ChildItem Env: | Where-Object { $_.Name -like 'PATH*' -or $_.Name -like '*_PATH' }).Name)) {
+                $cacheJournal.EnvVars[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+            }
+            $cacheJournal.UserEnvBefore = $origUserEnv
+            $cacheJournal.MachinePath = $origMachinePath
+            $cacheJournal.OutputFiles = @($tmpOut, "$tmpOut.err")
             $shortcutBefore = Get-ShortcutSnapshot -BackupDir (Join-Path $cacheDir 'shortcuts-backup')
+            $cacheJournal.ShortcutBefore = $shortcutBefore
 
             $env:SCOOP = $cacheDir
             if ($ISOLATED) {
@@ -1441,6 +1653,7 @@ function Install-Package {
                 # Keep Scoop's own "Start Menu\Programs\Scoop Apps" folder out of the
                 # picture while the throwaway install runs (see Redirect-ScoopAppsFolder).
                 $scoopAppsState = Redirect-ScoopAppsFolder -CacheDir $cacheDir
+                $cacheJournal.ScoopAppsState = $scoopAppsState
                 $proc = Start-Process -FilePath (Get-ShellExe) `
                     -ArgumentList @('-NoProfile', '-Command', ('scoop ' + ($scoopArgs -join ' '))) `
                     -NoNewWindow -Wait -RedirectStandardOutput $tmpOut -RedirectStandardError "$tmpOut.err" -PassThru
@@ -1532,7 +1745,7 @@ function Install-Package {
             Write-Host "[scoopx] ERROR: scoop failed to install '$PkgSpec'." -ForegroundColor Red
             foreach ($line in $scoopOutput) { if ($line) { Write-Host "  $line" } }
             Write-Host "[scoopx] Nothing was installed. Fix the problem above and run again." -ForegroundColor Red
-            if (-not $cacheDirExisted) { Remove-CacheRoot -Path $cacheDir }
+            # The finally rolls the run back; do not also delete the root here.
             return $null
         }
     }
@@ -1594,12 +1807,21 @@ function Install-Package {
             Write-Host "[scoopx] scoop reported:"
             foreach ($line in $scoopOutput) { if ($line) { Write-Host "  $line" } }
         }
-        if (-not $cacheDirExisted) { Remove-CacheRoot -Path $cacheDir }
         return $null
     }
 
     if (-not $SILENT) { Write-Host -NoNewline "`r[scoopx] Package installed.                                                   " }
+    $installCompleted = $true
     return $cacheDir
+    } finally {
+        # Any exit that did not reach the success mark - scoop's own failure,
+        # a partial unpack, an exception thrown by any step above - undoes the
+        # run: shortcuts moved back out of the menus, shortcuts the install
+        # overwrote restored from the snapshot, persistent env/PATH reverted,
+        # temp files removed and a root this run created deleted.
+        if (-not $installCompleted) { Rollback-InstallJournal -Journal $cacheJournal }
+        Exit-ScoopxLock
+    }
 }
 
 function Run-WithEnv {
@@ -2214,6 +2436,12 @@ function Invoke-Links {
     $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
     $storeRoot = Join-Path $SCOOPX_DATA 'shortcuts'
 
+    # Every .lnk this touches lives in a shared folder (the store, or the real
+    # Start Menu with --system) - the same places an install moves files in and
+    # out of. Only "fix" writes, so only it takes the lock.
+    $linksLocked = $false
+    if ($Mode -eq 'fix' -and -not $DryRun) { $null = Enter-ScoopxLock; $linksLocked = $true }
+
     if ($Mode -and ($Mode -notin @('check', 'fix'))) {
         Write-Host "Unknown links subcommand: $Mode"
         Write-Host "Usage: scoopx links [check|fix] [--dry-run] [--json] [--system]"
@@ -2442,6 +2670,7 @@ function Invoke-Links {
     Write-Host ""
     Write-Host "Rewritten: $fixed, moved: $moved, left alone: $failed"
     if ($moved -gt 0 -or $fixed -gt 0) { Write-Host "Log: $logPath" }
+    if ($linksLocked) { Exit-ScoopxLock }
     exit $(if ($failed -gt 0) { 1 } else { 0 })
 }
 
@@ -2772,6 +3001,9 @@ function Verify-Cache {
     }
     if ($removable.Count -eq 0 -and $adopt.Count -eq 0) { Write-Host "Nothing to fix."; return }
 
+    # --fix deletes roots and rewrites index.json: shared writes.
+    $null = Enter-ScoopxLock
+    try {
     Write-Host "`nFixing..."
     $removed = @{}
     foreach ($r in $removable) {
@@ -2796,6 +3028,7 @@ function Verify-Cache {
     $idx.version = 1
     $idx | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8
     Write-Host "Fixed: $($removable.Count) removed, $($adopt.Count) re-indexed."
+    } finally { Exit-ScoopxLock }
 }
 
 function Invoke-Cache {
@@ -2808,8 +3041,6 @@ function Invoke-Cache {
     # `purge`, which silently deleted a cache root.
     param([string]$Subcommand, [string]$Target)
 
-    $idxPath = Join-Path $SCOOPX_DATA 'index.json'
-
     if (-not $Subcommand -or $Subcommand -eq 'list') {
         # The listing is the default; `cache info` was a second renderer of the
         # same data with a different layout, so it is gone.
@@ -2818,63 +3049,10 @@ function Invoke-Cache {
     }
 
     if ($Subcommand -eq 'purge') {
-        $cacheDir = Join-Path $SCOOPX_DATA 'cache'
-        if (-not (Test-Path -LiteralPath $cacheDir)) { Write-Host "No cache found."; return }
-
-        if ($Target) {
-            # Match index entries AND roots on disk. index.json only lists
-            # successful installs, so a failed install must still be purgeable.
-            $keys = @()
-            if (Test-Path -LiteralPath $idxPath) {
-                try {
-                    $idx = Get-Content -LiteralPath $idxPath -Raw | ConvertFrom-Json
-                    foreach ($k in @($idx.entries.PSObject.Properties.Name)) {
-                        $e = $idx.entries.$k
-                        if (($k -ieq $Target) -or ($e.package -and ($e.package -ieq $Target))) { $keys += $k }
-                    }
-                } catch { $idx = $null }
-            }
-            foreach ($k in (Find-CacheRootsForPackage -Package $Target)) {
-                if ($keys -notcontains $k) { $keys += $k }
-            }
-            if ($keys.Count -eq 0) { Write-Host "Package '$Target' not found in cache."; exit 1 }
-
-            foreach ($k in $keys) {
-                $cp = Join-Path $cacheDir $k
-                if (Test-Path -LiteralPath $cp) {
-                    $size = Get-CacheDirSize -Path $cp
-                    Remove-CacheRoot -Path $cp
-                    if (Test-Path -LiteralPath $cp) {
-                        Write-Host "  Could not remove $k ($cp)" -ForegroundColor Red
-                        continue
-                    }
-                    Write-Host "  Removed $Target ($k)  ($([math]::Round($size/1MB,1)) MB)"
-                } else {
-                    Write-Host "  $k ($Target)  (already missing)"
-                }
-                if ($idx -and $idx.entries.PSObject.Properties[$k]) {
-                    $idx.entries.PSObject.Properties.Remove($k)
-                }
-            }
-            if ($idx) { $idx | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8 }
-        } else {
-            Write-Host "Purging scoopx cache..."
-            $totalSize = 0; $count = 0
-            foreach ($dir in @(Get-ChildItem -LiteralPath $cacheDir -Directory -Force -ErrorAction SilentlyContinue)) {
-                $size = Get-CacheDirSize -Path $dir.FullName
-                $totalSize += $size; $count++
-                Write-Host "  $($dir.Name)  ($([math]::Round($size/1MB,1)) MB)"
-                # Remove-CacheRoot unlinks the junctions into the real Scoop first,
-                # so a purge can never delete the real persist/ or the reused
-                # dependency copies living in the real apps\.
-                Remove-CacheRoot -Path $dir.FullName
-                if (Test-Path -LiteralPath $dir.FullName) {
-                    Write-Host "  Could not remove $($dir.Name)" -ForegroundColor Red
-                }
-            }
-            @{ version = 1; entries = @{} } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8
-            Write-Host "Purged $count entries ($([math]::Round($totalSize/1MB,1)) MB freed)"
-        }
+        # Purging deletes roots another run may be installing into, and a
+        # concurrent `verify --fix` re-indexes the same ones. Serialise.
+        $null = Enter-ScoopxLock
+        try { Invoke-CachePurge -Target $Target } finally { Exit-ScoopxLock }
         return
     }
 
@@ -2883,9 +3061,76 @@ function Invoke-Cache {
     exit 1
 }
 
+function Invoke-CachePurge {
+    param([string]$Target)
+
+    $idxPath = Join-Path $SCOOPX_DATA 'index.json'
+    $cacheDir = Join-Path $SCOOPX_DATA 'cache'
+    if (-not (Test-Path -LiteralPath $cacheDir)) { Write-Host "No cache found."; return }
+
+    if ($Target) {
+        # Match index entries AND roots on disk. index.json only lists
+        # successful installs, so a failed install must still be purgeable.
+        $keys = @()
+        $idx = $null
+        if (Test-Path -LiteralPath $idxPath) {
+            try {
+                $idx = Get-Content -LiteralPath $idxPath -Raw | ConvertFrom-Json
+                foreach ($k in @($idx.entries.PSObject.Properties.Name)) {
+                    $e = $idx.entries.$k
+                    if (($k -ieq $Target) -or ($e.package -and ($e.package -ieq $Target))) { $keys += $k }
+                }
+            } catch { $idx = $null }
+        }
+        foreach ($k in (Find-CacheRootsForPackage -Package $Target)) {
+            if ($keys -notcontains $k) { $keys += $k }
+        }
+        if ($keys.Count -eq 0) { Write-Host "Package '$Target' not found in cache."; exit 1 }
+
+        foreach ($k in $keys) {
+            $cp = Join-Path $cacheDir $k
+            if (Test-Path -LiteralPath $cp) {
+                $size = Get-CacheDirSize -Path $cp
+                Remove-CacheRoot -Path $cp
+                if (Test-Path -LiteralPath $cp) {
+                    Write-Host "  Could not remove $k ($cp)" -ForegroundColor Red
+                    continue
+                }
+                Write-Host "  Removed $Target ($k)  ($([math]::Round($size/1MB,1)) MB)"
+            } else {
+                Write-Host "  $k ($Target)  (already missing)"
+            }
+            if ($idx -and $idx.entries.PSObject.Properties[$k]) {
+                $idx.entries.PSObject.Properties.Remove($k)
+            }
+        }
+        if ($idx) { $idx | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8 }
+    } else {
+        Write-Host "Purging scoopx cache..."
+        $totalSize = 0; $count = 0
+        foreach ($dir in @(Get-ChildItem -LiteralPath $cacheDir -Directory -Force -ErrorAction SilentlyContinue)) {
+            $size = Get-CacheDirSize -Path $dir.FullName
+            $totalSize += $size; $count++
+            Write-Host "  $($dir.Name)  ($([math]::Round($size/1MB,1)) MB)"
+            # Remove-CacheRoot unlinks the junctions into the real Scoop first,
+            # so a purge can never delete the real persist/ or the reused
+            # dependency copies living in the real apps\.
+            Remove-CacheRoot -Path $dir.FullName
+            if (Test-Path -LiteralPath $dir.FullName) {
+                Write-Host "  Could not remove $($dir.Name)" -ForegroundColor Red
+            }
+        }
+        @{ version = 1; entries = @{} } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8
+        Write-Host "Purged $count entries ($([math]::Round($totalSize/1MB,1)) MB freed)"
+    }
+}
 # ============================================================================
 # Main entry point
 # ============================================================================
+
+# A run that dies without releasing the mutex would block every later scoopx for
+# the full 120 s timeout, so the release is also wired into the exit path.
+Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action { if ($script:SCOOPX_LOCK_HELD -gt 0) { Exit-ScoopxLock } } | Out-Null
 
 # Parse arguments
 $SILENT = $false; $NO_CLEANUP = $false; $NO_CACHE = $false
