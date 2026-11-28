@@ -9,7 +9,7 @@ build, install or update.
 scoopx jq --version
 scoopx --from 7zip 7zfm
 scoopx aria2            # package with a single bin: runs it directly
-scoopx cached           # what is currently cached?
+scoopx cache            # what is currently cached?
 ```
 
 ---
@@ -58,7 +58,7 @@ the script can still resolve its own location.
 ### 2.2 One run, step by step
 
 1. **Parse arguments.** Subcommands (`shortcut`, `binpath`, `links`, `listbin`,
-   `hasbin`, `cache`, `cached`, `help`), options (`--from`, `--shortcut`,
+   `hasbin`, `cache`, `help`), options (`--from`, `--shortcut`,
    `--isolated`, `--no-cache`, `--keep`, `--silent`, `--verbose`, `--arch`, …),
    then the binary (or shortcut) and its arguments.
 2. **Normalize the package spec.** `7zip`, `gh@2.7.0`, `main/aria2`,
@@ -241,7 +241,7 @@ files (an empty `current` left by a failed install is residue, not a hit).
 - `cache purge <pkg>` matches index entries *and* roots on disk (case-insensitive),
   so a residue root is removable even though it was never recorded.
 - A cache hit with an unindexed root writes the metadata back on the spot, so
-  `cached`/`cache info` never hide a root that `scoopx <pkg>` would reuse.
+  `cache` never hides a root that `scoopx <pkg>` would reuse.
 - The cache key lower-cases the package name, so `scoopx Aria2` and `scoopx aria2`
   share one root (`cache verify` collapses roots made before that fix).
 
@@ -262,8 +262,7 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `scoopx links [check\|fix] [--dry-run] [--json] [--system]` | Audit the `.lnk` files scoopx owns; `fix` rewrites dead/drifting targets and moves stray links out of the real menus. |
 | `scoopx listbin <pkg>` | Print `bin` entries from the manifest (no install). |
 | `scoopx hasbin [--from <pkg>] [bin]` | Test whether a binary/package exists; exit code only. |
-| `scoopx cached [filter] [--json]` | List cached applications (alias: `cache list`). |
-| `scoopx cache info` | Cache usage summary. |
+| `scoopx cache [list] [filter] [--json]` | List cached applications and disk usage (the default view). |
 | `scoopx cache purge [pkg]` | Remove all cached packages, or one package (matched in the index and on disk). |
 | `scoopx cache verify [--fix]` | Validate cache roots against the disk; `--fix` removes broken roots and re-indexes usable ones. |
 | `scoopx help [command]` | Built-in help. |
@@ -284,7 +283,7 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `--keep` | Keep the cache directory after the run (debugging). |
 | `-q`, `--silent` | Suppress progress output. |
 | `--verbose` | Print cache decisions and install steps. |
-| `--json` | Machine-readable output for `cached` / `cache list` / `binpath` / `links check`. |
+| `--json` | Machine-readable output for `cache` / `binpath` / `links check`. |
 | `--fix` | With `cache verify`: delete broken entries; with `links`: rewrite/relocate broken links. |
 | `--dry-run` | With `links fix`: show the plan without changing anything. |
 | `--system` | With `links`: include the real Start Menu and Desktop in the scan. |
@@ -337,10 +336,10 @@ scoopx links fix --system
 
 # Scripting
 if (scoopx hasbin --from 7zip 7zfm -q) { '7zfm available' }
-scoopx cached --json | ConvertFrom-Json | Select-Object package, version, size
+scoopx cache --json | ConvertFrom-Json | Select-Object package, version, size
 
 # Cache maintenance
-scoopx cached
+scoopx cache
 scoopx cache verify --fix
 scoopx cache purge 7zip
 ```

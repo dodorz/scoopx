@@ -17,15 +17,15 @@ exit /b %errorlevel%
     scoopx listbin 7zip
     scoopx hasbin git
     scoopx hasbin --from 7zip 7zfm
-    scoopx cache info
-    scoopx cache purge
-    scoopx cached
+    scoopx cache
+    scoopx cache verify --fix
+    scoopx cache purge 7zip
 #>
 
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.6.1'
+$VERSION = '1.7.0'
 
 # ============================================================================
 # Helper functions (defined first)
@@ -159,27 +159,17 @@ function Show-Help {
                 Write-Host "Every fix is appended to %LOCALAPPDATA%\scoopx\links-fix.tsv."
             }
             'cache' {
-                Write-Host "Usage: scoopx cache [info|list|purge|verify] [package]"
+                Write-Host "Usage: scoopx cache [list|purge|verify] [package]"
                 Write-Host ""
                 Write-Host "Subcommands:"
-                Write-Host "  info        Show cache usage (default)"
-                Write-Host "  list        List cached packages (optionally filter by package)"
+                Write-Host "  list [pkg]  List cached packages (default), optionally filtered"
                 Write-Host "  purge       Remove all cached packages"
                 Write-Host "  purge <pkg> Remove a specific package from cache"
-                Write-Host "  verify      Check cache integrity"
+                Write-Host "  verify      Diff the cache roots on disk against index.json"
                 Write-Host ""
                 Write-Host "Options:"
-                Write-Host "  --fix       Remove broken entries during verify"
+                Write-Host "  --fix       With verify: remove broken roots, re-index usable ones"
                 Write-Host "  --json      Machine-readable output (list)"
-            }
-            'cached' {
-                Write-Host "Usage: scoopx cached [package] [--json]"
-                Write-Host ""
-                Write-Host "Lists the applications currently cached by scoopx (same as"
-                Write-Host "cache list). <package> filters by name, version or cache key."
-                Write-Host ""
-                Write-Host "Options:"
-                Write-Host "  --json      Print the list as JSON"
             }
             'hasbin' {
                 Write-Host "Usage: scoopx hasbin [--from <package>] [binary]"
@@ -208,8 +198,7 @@ function Show-Help {
     Write-Host "       scoopx links [check|fix] [--dry-run] [--json] [--system]"
     Write-Host "       scoopx listbin <package>"
     Write-Host "       scoopx hasbin [--from <package>] [binary]"
-    Write-Host "       scoopx cached [package]"
-    Write-Host "       scoopx cache [info|list|purge|verify]"
+    Write-Host "       scoopx cache [list|purge|verify]"
     Write-Host ""
     Write-Host "Commands:"
     Write-Host "  <bin> [args...]               Run bin (system or package)"
@@ -221,13 +210,11 @@ function Show-Help {
     Write-Host "  links [check|fix]             Audit/fix scoopx shortcut links"
     Write-Host "  listbin <pkg>                  List bin entries from manifest"
     Write-Host "  hasbin [--from <pkg>] <bin>    Check if binary exists (exit code only)"
-    Write-Host "  cached [pkg]                  List cached packages"
-    Write-Host "  cache info                    Show cache usage"
-    Write-Host "  cache list [pkg]              List cached packages (--json supported)"
+    Write-Host "  cache [list] [pkg]            List cached packages (default view, --json)"
     Write-Host "  cache purge                   Remove all cached packages"
     Write-Host "  cache purge <pkg>             Remove specific package from cache (index or disk)"
-    Write-Host "  cache verify [--fix]          Check cache integrity; --fix removes broken roots"
-    Write-Host "                                and re-indexes usable ones already on disk"
+    Write-Host "  cache verify [--fix]          Diff the roots on disk against index.json;"
+    Write-Host "                                --fix removes broken roots and re-indexes usable ones"
     Write-Host ""
     Write-Host "Package Formats (--from):"
     Write-Host "  <package>                    Package name (uses cached version if available)"
@@ -2524,7 +2511,10 @@ function Get-CacheDirSize {
     return $sum
 }
 
-function Invoke-Cached {
+function Invoke-CacheList {
+    # The single listing renderer for every cache view: `scoopx cache` (no
+    # subcommand) and `scoopx cache list [pkg]`. There used to be two (`cached`
+    # and `cache info`) with different column layouts; one is enough.
     param([string]$Filter, [bool]$AsJson)
 
     $entries = Get-CacheEntries
@@ -2583,9 +2573,9 @@ function Invoke-Cached {
         return
     }
 
-    Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5}" -f 'PACKAGE', 'VERSION', 'ARCH', 'SIZE', 'STATUS', 'CACHED')
+    Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5,-13} {6}" -f 'PACKAGE', 'VERSION', 'ARCH', 'SIZE', 'STATUS', 'CACHED', 'KEY')
     foreach ($r in @($rows | Sort-Object package, version, arch)) {
-        Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5}" -f $r.package, $r.version, $r.arch, "$([math]::Round($r.size/1MB,1)) MB", $r.status, $r.installed)
+        Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5,-13} {6}" -f $r.package, $r.version, $r.arch, "$([math]::Round($r.size/1MB,1)) MB", $r.status, $r.installed, $r.key)
     }
 
     $cachedCount = @($rows | Where-Object { $_.status -eq 'cached' }).Count
@@ -2809,40 +2799,25 @@ function Verify-Cache {
 }
 
 function Invoke-Cache {
+    # One entry point for every cache view, with exactly one spelling per action:
+    #   scoopx cache                -> list (the default view)
+    #   scoopx cache list [pkg]     -> same list, optionally filtered
+    #   scoopx cache verify [--fix] -> diff the roots on disk against index.json
+    #   scoopx cache purge [pkg]    -> delete a root (or all of them)
+    # There is no `cache <pkg>` shorthand: a bare package name used to mean
+    # `purge`, which silently deleted a cache root.
     param([string]$Subcommand, [string]$Target)
 
     $idxPath = Join-Path $SCOOPX_DATA 'index.json'
 
-    if ($Subcommand -eq 'list') { Invoke-Cached -Filter $Target -AsJson $JSON_OUT; return }
-
-    if (-not $Subcommand -or $Subcommand -eq 'info') {
-        Write-Host "Scoopx Cache:`n  Data dir: $SCOOPX_DATA`n"
-        # Same view as `cached`: disk roots plus index.json, so `info` never
-        # hides a root that `scoopx <pkg>` would happily reuse.
-        $entries = @(Get-CacheEntries)
-        if ($entries.Count -eq 0) { Write-Host "  (no cache)"; return }
-
-        $totalSize = 0; $count = 0
-        foreach ($en in ($entries | Sort-Object Package, Version, Arch)) {
-            $exists = Test-Path -LiteralPath $en.Path
-            $installed = $false
-            if ($exists -and $en.Package) {
-                $installed = Test-PackageInstalled -PkgDir (Join-Path (Join-Path $en.Path 'apps') $en.Package)
-            }
-            $status = if (-not $exists) { 'missing' }
-                      elseif (-not $installed) { 'incomplete' }
-                      elseif (-not $en.Indexed) { 'unindexed' }
-                      else { 'cached' }
-            $size = if ($exists) { Get-CacheDirSize -Path $en.Path } else { 0 }
-            $totalSize += $size; $count++
-            $pkgStr = if ($en.Package) { $en.Package } else { '?' }
-            $verStr = if ($en.Version) { $en.Version } else { '?' }
-            $archStr = if ($en.Arch) { $en.Arch } else { '?' }
-            Write-Host "  $pkgStr $verStr $archStr  $([math]::Round($size/1MB,1)) MB  [$status]  $($en.Key)"
-        }
-        Write-Host "`nTotal: $count entries, $([math]::Round($totalSize/1MB,1)) MB"
+    if (-not $Subcommand -or $Subcommand -eq 'list') {
+        # The listing is the default; `cache info` was a second renderer of the
+        # same data with a different layout, so it is gone.
+        Invoke-CacheList -Filter $Target -AsJson $JSON_OUT
+        return
     }
-    elseif ($Subcommand -eq 'purge') {
+
+    if ($Subcommand -eq 'purge') {
         $cacheDir = Join-Path $SCOOPX_DATA 'cache'
         if (-not (Test-Path -LiteralPath $cacheDir)) { Write-Host "No cache found."; return }
 
@@ -2900,13 +2875,12 @@ function Invoke-Cache {
             @{ version = 1; entries = @{} } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8
             Write-Host "Purged $count entries ($([math]::Round($totalSize/1MB,1)) MB freed)"
         }
+        return
     }
-    else {
-        Write-Host "Unknown subcommand: $Subcommand"
-        Write-Host "Usage: scoopx cache [info|list|purge|verify] [package]"
-        Write-Host "       scoopx cached [package]"
-        exit 1
-    }
+
+    Write-Host "Unknown subcommand: $Subcommand"
+    Write-Host "Usage: scoopx cache [list|purge|verify] [package]"
+    exit 1
 }
 
 # ============================================================================
@@ -2931,10 +2905,15 @@ while ($i -lt $allArgs.Count) {
         $SUBCOMMAND = 'cache'; $i++
         if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') {
             $SUBCOMMAND_ARG = $allArgs[$i]; $i++
-            if ($SUBCOMMAND_ARG -notin @('info', 'list', 'purge', 'verify')) {
-                # `cache <pkg>` is shorthand for `cache purge <pkg>`
-                $SUBCOMMAND_ARG2 = $SUBCOMMAND_ARG
-                $SUBCOMMAND_ARG = 'purge'
+            if ($SUBCOMMAND_ARG -eq 'info') {
+                # `cache info` was a second renderer of the same listing.
+                $SUBCOMMAND_ARG = 'list'
+            } elseif ($SUBCOMMAND_ARG -notin @('list', 'purge', 'verify')) {
+                # No `cache <pkg>` shorthand: it used to mean `purge`, so
+                # `scoopx cache 7zip` silently deleted the cache root.
+                Write-Host "ERROR: unknown cache subcommand '$SUBCOMMAND_ARG'."
+                Write-Host "Usage: scoopx cache [list|purge|verify] [package]"
+                exit 1
             } elseif ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') {
                 $SUBCOMMAND_ARG2 = $allArgs[$i]; $i++
             }
@@ -2944,14 +2923,13 @@ while ($i -lt $allArgs.Count) {
     if ($arg -eq 'help') { $SUBCOMMAND = 'help'; $i++; if ($i -lt $allArgs.Count) { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }; continue }
     if ($arg -eq 'shortcut') { $SUBCOMMAND = 'shortcut'; $i++; continue }
     if ($arg -eq 'listbin') { $SUBCOMMAND = 'listbin'; $i++; continue }
-    if ($arg -eq 'binpath' -or $arg -eq 'which') { $SUBCOMMAND = 'binpath'; $i++; continue }
+    if ($arg -eq 'binpath') { $SUBCOMMAND = 'binpath'; $i++; continue }
     if ($arg -eq 'hasbin') { $SUBCOMMAND = 'hasbin'; $i++; continue }
     if ($arg -eq 'links') {
         $SUBCOMMAND = 'links'; $i++
         if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }
         continue
     }
-    if ($arg -eq 'cached' -or $arg -eq 'listcached') { $SUBCOMMAND = 'cached'; $i++; if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }; continue }
     if ($arg -eq '--silent' -or $arg -eq '-q') { $SILENT = $true; $i++; continue }
     if ($arg -eq '--keep') { $NO_CLEANUP = $true; $i++; continue }
     if ($arg -eq '--no-cache' -or $arg -eq '-k') { $NO_CACHE = $true; $i++; continue }
@@ -3014,15 +2992,14 @@ if (-not $SUBCOMMAND -and -not $BIN -and -not $script:SCOOP_FROM) { Show-Help; e
 switch ($SUBCOMMAND) {
     'cache'    {
         if ($SUBCOMMAND_ARG -eq 'verify') { Verify-Cache -Fix $CACHE_FIX }
-        elseif ($SUBCOMMAND_ARG -eq 'list') { Invoke-Cached -Filter $SUBCOMMAND_ARG2 -AsJson $JSON_OUT; exit 0 }
-        else { Invoke-Cache -Subcommand $SUBCOMMAND_ARG -Target $SUBCOMMAND_ARG2 }
+        else {
+            # cache list --json 7zip: the options are consumed anywhere in the
+            # line, so the filter can arrive after them in $BIN.
+            $target = $SUBCOMMAND_ARG2
+            if (-not $target -and ($SUBCOMMAND_ARG -eq 'list') -and $BIN) { $target = $BIN }
+            Invoke-Cache -Subcommand $SUBCOMMAND_ARG -Target $target
+        }
         exit $LASTEXITCODE
-    }
-    'cached'   {
-        # Allow both 'cached <filter>' and 'cached --json <filter>'.
-        $filter = if ($SUBCOMMAND_ARG) { $SUBCOMMAND_ARG } else { $BIN }
-        Invoke-Cached -Filter $filter -AsJson $JSON_OUT
-        exit 0
     }
     'help'     { Show-Help -Command $SUBCOMMAND_ARG; exit 0 }
     'shortcut' { Invoke-Shortcut; exit $LASTEXITCODE }
