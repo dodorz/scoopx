@@ -61,6 +61,12 @@ the script can still resolve its own location.
    `hasbin`, `cache`, `help`), options (`--from`, `--shortcut`,
    `--isolated`, `--no-cache`, `--keep`, `--silent`, `--verbose`, `--arch`, …),
    then the binary (or shortcut) and its arguments.
+
+   `--help` / `-h` documents the subcommand it follows (`scoopx cache verify
+   --help`), and falls back to the top-level help only when nothing is being
+   run yet. After a package name it is passed through, so `scoopx jq --help`
+   asks jq, not scoopx. `scoopx help <command> [action]` prints the same text
+   without needing the subcommand position.
 2. **Normalize the package spec.** `7zip`, `gh@2.7.0`, `main/aria2`,
    `https://…/app.json`, `C:\…\app.json` are all reduced to
    `{ name, version, url, path }`.
@@ -301,7 +307,7 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `scoopx cache [list] [filter] [--json]` | List cached applications and disk usage (the default view). |
 | `scoopx cache purge [pkg]` | Remove all cached packages, or one package (matched in the index and on disk). |
 | `scoopx cache verify [--fix]` | Validate cache roots against the disk; `--fix` removes broken roots and re-indexes usable ones. |
-| `scoopx help [command]` | Built-in help. |
+| `scoopx help [command] [action]` | Help for one command or one cache action; same as `scoopx <command> --help`. |
 
 ### 3.2 Options
 

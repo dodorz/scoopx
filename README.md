@@ -85,7 +85,7 @@ scoopx cache [list|purge|verify] [package]
 | `cache purge` | Remove the whole cache. |
 | `cache purge <pkg>` | Remove one package from the cache (matched in the index or on disk). |
 | `cache verify [--fix]` | Check cache integrity; `--fix` removes broken roots and re-indexes usable ones. |
-| `help [command]` | Show help for a command. |
+| `help [command] [action]` | Help for one command, or for one cache action (`help cache verify`). `scoopx <command> --help` does the same. |
 
 ### Options
 

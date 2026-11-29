@@ -25,7 +25,7 @@ exit /b %errorlevel%
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.9.0'
+$VERSION = '1.10.0'
 $script:SCOOPX_LOCK_DEPTH = 0
 $script:SCOOPX_LOCK_HELD = 0
 
@@ -163,6 +163,11 @@ function Show-Help {
             'cache' {
                 Write-Host "Usage: scoopx cache [list|purge|verify] [package]"
                 Write-Host ""
+                Write-Host "Inspect and maintain the throwaway roots under"
+                Write-Host "%LOCALAPPDATA%\scoopx\cache. Run scoopx help cache list,"
+                Write-Host "scoopx help cache purge or scoopx help cache verify for the"
+                Write-Host "details of one action."
+                Write-Host ""
                 Write-Host "Subcommands:"
                 Write-Host "  list [pkg]  List cached packages (default), optionally filtered"
                 Write-Host "  purge       Remove all cached packages"
@@ -172,6 +177,68 @@ function Show-Help {
                 Write-Host "Options:"
                 Write-Host "  --fix       With verify: remove broken roots, re-index usable ones"
                 Write-Host "  --json      Machine-readable output (list)"
+            }
+            'list' {
+                Write-Host "Usage: scoopx cache [list] [filter] [--json]"
+                Write-Host ""
+                Write-Host "Lists the roots found in %LOCALAPPDATA%\scoopx\cache. This is the"
+                Write-Host "same view scoopx cache prints; <filter> matches the package"
+                Write-Host "name, the version or the cache key."
+                Write-Host ""
+                Write-Host "Columns: PACKAGE VERSION ARCH SIZE STATUS CACHED KEY."
+                Write-Host ""
+                Write-Host "Statuses:"
+                Write-Host "  cached      usable root, recorded in index.json"
+                Write-Host "  unindexed   usable root that index.json does not know about"
+                Write-Host "  incomplete  residue (empty current / no files); the next run"
+                Write-Host "              reinstalls over it"
+                Write-Host "  missing     index entry whose directory is gone"
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --json      Print the same rows as JSON"
+                Write-Host ""
+                Write-Host "Exit codes: 0 = listed, 1 = the filter matched nothing."
+            }
+            'purge' {
+                Write-Host "Usage: scoopx cache purge [package]"
+                Write-Host ""
+                Write-Host "Deletes cache roots. Without a package every root is removed."
+                Write-Host "With one, the package is matched case-insensitively in"
+                Write-Host "index.json AND in the roots on disk, so residue from a failed"
+                Write-Host "install - which the index never recorded - is removable too."
+                Write-Host ""
+                Write-Host "Each root's junctions into the real Scoop (persist\, cache\ and"
+                Write-Host "the reused dependencies in apps\) are unlinked before the root is"
+                Write-Host "deleted, so a purge can never delete the real installation."
+                Write-Host ""
+                Write-Host "There is no cache <package> shorthand: a bare package name used"
+                Write-Host "to mean purge, so scoopx cache 7zip deleted a root silently."
+                Write-Host ""
+                Write-Host "Exit codes: 0 = removed, 1 = package not found in cache."
+            }
+            'verify' {
+                Write-Host "Usage: scoopx cache verify [--fix]"
+                Write-Host ""
+                Write-Host "Diffs the cache roots on disk against index.json. The disk is the"
+                Write-Host "source of truth; the index is derived metadata that is rebuilt from"
+                Write-Host "it whenever the two disagree."
+                Write-Host ""
+                Write-Host "Rows:"
+                Write-Host "  OK      root and index agree"
+                Write-Host "  ADOPT   the index disagrees (root unindexed, or a different"
+                Write-Host "          package/version/arch); the line shows what the index claims"
+                Write-Host "  FAIL    root gone, package incomplete, broken junction, or a reused"
+                Write-Host "          dependency whose target was uninstalled"
+                Write-Host "  DUPE    two roots for the same package+version"
+                Write-Host ""
+                Write-Host "A missing manifest is only a note (bins still resolve by file name),"
+                Write-Host "never a reason to delete a working root."
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --fix   Remove FAIL and DUPE roots, and rewrite index.json from the"
+                Write-Host "          disk for every ADOPT root"
+                Write-Host ""
+                Write-Host "Exit codes: 0 = nothing to do, 1 = something needs fixing."
             }
             'hasbin' {
                 Write-Host "Usage: scoopx hasbin [--from <package>] [binary]"
@@ -187,6 +254,36 @@ function Show-Help {
                 Write-Host "Exit codes:"
                 Write-Host "  0   Found"
                 Write-Host "  1   Not found / package missing"
+            }
+            'listbin' {
+                Write-Host "Usage: scoopx listbin <package>"
+                Write-Host "       scoopx listbin --from <package>"
+                Write-Host ""
+                Write-Host "Prints the bin entries of a package's manifest as"
+                Write-Host "<label>  (<exe>)[ args], one per line. Nothing is installed:"
+                Write-Host "the manifest is read from your buckets only."
+                Write-Host ""
+                Write-Host "Exit codes: 0 = listed, 1 = package not found in the buckets."
+            }
+            'help' {
+                Write-Host "Usage: scoopx help [command]"
+                Write-Host "       scoopx <command> --help"
+                Write-Host ""
+                Write-Host "Prints the top-level help, or the help of one command:"
+                Write-Host ""
+                Write-Host "  install     the default action (install a package and run it)"
+                Write-Host "  shortcut    run a manifest shortcut"
+                Write-Host "  binpath     print the absolute path of a bin"
+                Write-Host "  links       audit/fix the shortcuts scoopx owns"
+                Write-Host "  listbin     print a package's bin entries (no install)"
+                Write-Host "  hasbin      test whether a binary/package exists"
+                Write-Host "  cache       list/purge/verify the cache"
+                Write-Host "  cache list | cache purge | cache verify   the cache actions"
+                Write-Host "  help        this text"
+                Write-Host ""
+                Write-Host "--help documents a scoopx command only where scoopx owns the"
+                Write-Host "argument. After a package name it belongs to the program being"
+                Write-Host "run: scoopx jq --help runs jq's --help."
             }
             default { Write-Host "Unknown command: $Command" }
         }
@@ -217,6 +314,8 @@ function Show-Help {
     Write-Host "  cache purge <pkg>             Remove specific package from cache (index or disk)"
     Write-Host "  cache verify [--fix]          Diff the roots on disk against index.json;"
     Write-Host "                                --fix removes broken roots and re-indexes usable ones"
+    Write-Host "  help [command]                Help for a command, or for one cache action"
+    Write-Host "                                (e.g. 'scoopx help cache verify')"
     Write-Host ""
     Write-Host "Package Formats (--from):"
     Write-Host "  <package>                    Package name (uses cached version if available)"
@@ -248,6 +347,16 @@ function Show-Help {
     Write-Host "  --silent               Suppress output"
     Write-Host "  --keep                 Keep cache dir after run"
     Write-Host "  --verbose              Verbose output"
+    Write-Host ""
+    Write-Host "Help:"
+    Write-Host "  scoopx help <command>        Document a command: install, shortcut, binpath,"
+    Write-Host "                               links, listbin, hasbin, cache, help"
+    Write-Host "  scoopx <command> --help      The same, asked from the command itself"
+    Write-Host "  scoopx help cache <action>   Document cache list, purge or verify"
+    Write-Host ""
+    Write-Host "  --help follows the argument it belongs to: after a subcommand it"
+    Write-Host "  documents that subcommand, after a package name it is handed to the"
+    Write-Host "  program being run (scoopx jq --help runs jq's own --help)."
 }
 
 function Get-PackageSpec {
@@ -3165,7 +3274,15 @@ while ($i -lt $allArgs.Count) {
         }
         continue
     }
-    if ($arg -eq 'help') { $SUBCOMMAND = 'help'; $i++; if ($i -lt $allArgs.Count) { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }; continue }
+    if ($arg -eq 'help') {
+        $SUBCOMMAND = 'help'; $i++
+        # `help <command> [<action>]` takes positionals only, never an option, so
+        # `scoopx help --help` documents `help` instead of looking for a command
+        # literally named "--help".
+        if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }
+        if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') { $SUBCOMMAND_ARG2 = $allArgs[$i]; $i++ }
+        continue
+    }
     if ($arg -eq 'shortcut') { $SUBCOMMAND = 'shortcut'; $i++; continue }
     if ($arg -eq 'listbin') { $SUBCOMMAND = 'listbin'; $i++; continue }
     if ($arg -eq 'binpath') { $SUBCOMMAND = 'binpath'; $i++; continue }
@@ -3200,7 +3317,23 @@ while ($i -lt $allArgs.Count) {
     if ($arg -eq '--json') { $JSON_OUT = $true; $i++; continue }
     if ($arg -eq '--system') { $SYSTEM_LINKS = $true; $i++; continue }
     if ($arg -eq '--dry-run') { $DRY_RUN = $true; $i++; continue }
-    if ($arg -eq '--help' -or $arg -eq '-h') { Show-Help; exit 0 }
+    if ($arg -eq '--help' -or $arg -eq '-h') {
+        # `scoopx <subcommand> --help` documents that subcommand. Anywhere else
+        # the flag belongs to the thing being run - `scoopx jq --help` must reach
+        # jq, not print scoopx's own banner - and with nothing given at all it is
+        # the top-level help.
+        if ($SUBCOMMAND) {
+            $topic = $SUBCOMMAND
+            # `cache list|purge|verify --help` documents that action, not the
+            # whole cache namespace.
+            if ($SUBCOMMAND -eq 'cache' -and ($SUBCOMMAND_ARG -in @('list', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG }
+            Show-Help -Command $topic
+            exit 0
+        }
+        if ($script:SCOOP_FROM -or $BIN) { $BIN_ARGS += $arg; $i++; continue }
+        Show-Help
+        exit 0
+    }
     if ($arg -eq '--independent' -or $arg -eq '-i') { $SCOOP_INDEP = $true; $i++; continue }
     if ($arg -eq '--skip-hash-check' -or $arg -eq '-s') { $SCOOP_SKIP_HASH = $true; $i++; continue }
     if ($arg -eq '--no-update-scoop' -or $arg -eq '-u') { $SCOOP_NO_UPDATE = $true; $i++; continue }
@@ -3246,7 +3379,14 @@ switch ($SUBCOMMAND) {
         }
         exit $LASTEXITCODE
     }
-    'help'     { Show-Help -Command $SUBCOMMAND_ARG; exit 0 }
+    'help'     {
+        # `help cache verify` documents that one cache action; plain
+        # `help cache` documents the namespace.
+        $topic = $SUBCOMMAND_ARG
+        if (-not $topic -and $BIN) { $topic = $BIN }
+        if ($topic -eq 'cache' -and $SUBCOMMAND_ARG2 -and ($SUBCOMMAND_ARG2 -in @('list', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG2 }
+        Show-Help -Command $topic; exit 0
+    }
     'shortcut' { Invoke-Shortcut; exit $LASTEXITCODE }
     'listbin'  { Invoke-ListBin; exit $LASTEXITCODE }
     'binpath'  { Invoke-BinPath; exit $LASTEXITCODE }
