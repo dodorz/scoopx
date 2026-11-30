@@ -24,8 +24,11 @@ exit /b %errorlevel%
 
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
-$SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.10.0'
+# The data root is %LOCALAPPDATA%\scoopx unless the environment or --data-dir
+# says otherwise. It is read by the helpers below at call time, so the option
+# parser can still reassign it before anything touches the cache.
+$SCOOPX_DATA = if ($env:SCOOPX_DATA) { $env:SCOOPX_DATA } else { Join-Path $env:LOCALAPPDATA 'scoopx' }
+$VERSION = '1.11.0'
 $script:SCOOPX_LOCK_DEPTH = 0
 $script:SCOOPX_LOCK_HELD = 0
 
@@ -77,6 +80,36 @@ function Resolve-ExistingCacheRoot {
     if ($candidates.Count -eq 0) { return $null }
     $picked = @($candidates | Sort-Object { if ($_.Meta.Installed) { [datetime]$_.Meta.Installed } else { [datetime]::MinValue } } -Descending)[0]
     return $picked.Key
+}
+
+function Resolve-CachedPackageRoot {
+    # The cache root of an already-installed package, or $null. This is the only
+    # lookup --cached-only permits: no lock, no index write, no install.
+    param(
+        [string]$Package,
+        [string]$Version,
+        [string]$Arch
+    )
+    if (-not $Package) { return $null }
+    $key = Resolve-ExistingCacheRoot -Package $Package -Version $Version -Arch $Arch
+    if (-not $key) { return $null }
+    $root = Join-Path (Join-Path $SCOOPX_DATA 'cache') $key
+    # A root that exists but holds no package is failed-install residue, not a
+    # cache hit; nothing runnable comes out of it.
+    if (-not (Test-PackageInstalled -PkgDir (Join-Path (Join-Path $root 'apps') $Package))) { return $null }
+    return $root
+}
+
+function Show-Version {
+    # `scoopx --version`. A consumer has to be able to tell what it is talking
+    # to before it calls `cache export`; --version used to be treated as a
+    # package name and handed to `scoop install`.
+    Write-Output "scoopx $VERSION"
+    if ($VERBOSE) {
+        Write-Output "data:  $SCOOPX_DATA"
+        Write-Output "cache: $(Join-Path $SCOOPX_DATA 'cache')"
+        Write-Output "script: $SCRIPT_DIR"
+    }
 }
 
 function Show-Help {
@@ -167,22 +200,74 @@ function Show-Help {
                 Write-Host "Every fix is appended to %LOCALAPPDATA%\scoopx\links-fix.tsv."
             }
             'cache' {
-                Write-Host "Usage: scoopx cache [list|purge|verify] [package]"
+                Write-Host "Usage: scoopx cache [list|export|find|purge|verify] [package]"
                 Write-Host ""
                 Write-Host "Inspect and maintain the throwaway roots under"
-                Write-Host "%LOCALAPPDATA%\scoopx\cache. Run scoopx help cache list,"
-                Write-Host "scoopx help cache purge or scoopx help cache verify for the"
-                Write-Host "details of one action."
+                Write-Host "%LOCALAPPDATA%\scoopx\cache. Run scoopx help cache export,"
+                Write-Host "scoopx help cache find, scoopx help cache list, scoopx help cache"
+                Write-Host "purge or scoopx help cache verify for the details of one action."
                 Write-Host ""
                 Write-Host "Subcommands:"
                 Write-Host "  list [pkg]  List cached packages (default), optionally filtered"
+                Write-Host "  export      JSON inventory of what the cache can run (paths, args, env)"
+                Write-Host "  find <name> Which cached package provides this bin/shim/shortcut"
                 Write-Host "  purge       Remove all cached packages"
                 Write-Host "  purge <pkg> Remove a specific package from cache"
                 Write-Host "  verify      Diff the cache roots on disk against index.json"
                 Write-Host ""
                 Write-Host "Options:"
                 Write-Host "  --fix       With verify: remove broken roots, re-index usable ones"
-                Write-Host "  --json      Machine-readable output (list)"
+                Write-Host "  --json      Machine-readable output (list, find, export)"
+                Write-Host "  --compress  Single-line JSON (export)"
+                Write-Host "  --no-size   Skip the recursive size walk (list)"
+                Write-Host "  --size      Include per-root size (export; off by default)"
+            }
+            'export' {
+                Write-Host "Usage: scoopx cache export [filter] [--json] [--size] [--compress]"
+                Write-Host ""
+                Write-Host "Prints one JSON document describing everything the cache can run,"
+                Write-Host "for consumers that are not scoopx (a launcher that indexes the"
+                Write-Host "cache, a script that builds shortcuts):"
+                Write-Host ""
+                Write-Host "  entries[]  one row per cache root:"
+                Write-Host "    key, package, version, arch, bucket, installed, path, app_dir"
+                Write-Host "    status       cached | unindexed | incomplete | no-entry-point"
+                Write-Host "    description  from the cached manifest"
+                Write-Host "    bins[]       label, exe, path (absolute), args, exists"
+                Write-Host "    shortcuts[]  label, exe, path, lnk, exists"
+                Write-Host "    shims[]      label, path, target, exists"
+                Write-Host "    entry_points[]  deduplicated union of the three: label, kind,"
+                Write-Host "                    path, args"
+                Write-Host "    env_add_path[]  absolute directories the package wants on PATH"
+                Write-Host "    env_set         variables with $dir/$version/$persist_dir expanded"
+                Write-Host ""
+                Write-Host "Read-only and offline: no lock, no install, no index write. The"
+                Write-Host "manifest is read from the cache root first, so a broken buckets"
+                Write-Host "junction does not empty the list. Size is opt-in (--size) because"
+                Write-Host "measuring roots walks the whole cache."
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --json      Accepted for symmetry; export always emits JSON"
+                Write-Host "  --size      Add a per-root 'size' in bytes"
+                Write-Host "  --compress  Emit a single line"
+                Write-Host ""
+                Write-Host "Exit codes: 0 = exported (possibly empty), 1 = cache unreadable."
+            }
+            'find' {
+                Write-Host "Usage: scoopx cache find <name> [--json]"
+                Write-Host ""
+                Write-Host "Reverse lookup: which cached package provides this name? Matches a"
+                Write-Host "bin label, a shim, a shortcut label, or an exe file name with or"
+                Write-Host "without '.exe'. This is what makes 'scoopx --cached-only <name>'"
+                Write-Host "work without knowing the package:"
+                Write-Host ""
+                Write-Host "  scoopx cache find aria2c"
+                Write-Host "  scoopx --cached-only aria2c --version"
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --json      Print matches as JSON"
+                Write-Host ""
+                Write-Host "Exit codes: 0 = found, 1 = not in the cache."
             }
             'list' {
                 Write-Host "Usage: scoopx cache [list] [filter] [--json]"
@@ -283,8 +368,9 @@ function Show-Help {
                 Write-Host "  links       audit/fix the shortcuts scoopx owns"
                 Write-Host "  listbin     print a package's bin entries (no install)"
                 Write-Host "  hasbin      test whether a binary/package exists"
-                Write-Host "  cache       list/purge/verify the cache"
-                Write-Host "  cache list | cache purge | cache verify   the cache actions"
+                Write-Host "  cache       list/export/find/purge/verify the cache"
+                Write-Host "  cache list | cache export | cache find | cache purge | cache verify"
+                Write-Host "              the individual cache actions"
                 Write-Host "  help        this text"
                 Write-Host ""
                 Write-Host "--help documents a scoopx command only where scoopx owns the"
@@ -303,7 +389,8 @@ function Show-Help {
     Write-Host "       scoopx links [check|fix] [--dry-run] [--json] [--system]"
     Write-Host "       scoopx listbin <package>"
     Write-Host "       scoopx hasbin [--from <package>] [binary]"
-    Write-Host "       scoopx cache [list|purge|verify]"
+    Write-Host "       scoopx cache [list|export|find|purge|verify] [package]"
+    Write-Host "       scoopx cache export [--json] [--size]"
     Write-Host ""
     Write-Host "Commands:"
     Write-Host "  <bin> [args...]               Run bin (system or package)"
@@ -316,6 +403,9 @@ function Show-Help {
     Write-Host "  listbin <pkg>                  List bin entries from manifest"
     Write-Host "  hasbin [--from <pkg>] <bin>    Check if binary exists (exit code only)"
     Write-Host "  cache [list] [pkg]            List cached packages (default view, --json)"
+    Write-Host "  cache export [pkg]            JSON inventory: every bin/shortcut/shim with"
+    Write-Host "                                its absolute path, args and environment"
+    Write-Host "  cache find <name>             Which cached package provides this bin"
     Write-Host "  cache purge                   Remove all cached packages"
     Write-Host "  cache purge <pkg>             Remove specific package from cache (index or disk)"
     Write-Host "  cache verify [--fix]          Diff the roots on disk against index.json;"
@@ -357,12 +447,21 @@ function Show-Help {
     Write-Host "  --silent               Suppress output"
     Write-Host "  --keep                 Keep cache dir after run"
     Write-Host "  --verbose              Verbose output"
+    Write-Host "  --cached-only          Use the cache or fail; never install or download."
+    Write-Host "                         A bin name is also resolved inside the cache, so"
+    Write-Host "                         'scoopx --cached-only aria2c' runs without --from."
+    Write-Host "  --version, -V          Print the scoopx version and exit"
+    Write-Host "  --data-dir <path>      Use another data root (default %LOCALAPPDATA%\scoopx,"
+    Write-Host "                         or $env:SCOOPX_DATA)"
+    Write-Host "  --no-size              Cache list: skip the recursive size walk"
+    Write-Host "  --size                 Cache export: include a per-root size"
+    Write-Host "  --compress             Cache export: single-line JSON"
     Write-Host ""
     Write-Host "Help:"
     Write-Host "  scoopx help <command>        Document a command: install, shortcut, binpath,"
     Write-Host "                               links, listbin, hasbin, cache, help"
     Write-Host "  scoopx <command> --help      The same, asked from the command itself"
-    Write-Host "  scoopx help cache <action>   Document cache list, purge or verify"
+    Write-Host "  scoopx help cache <action>   Document cache list, export, find, purge or verify"
     Write-Host ""
     Write-Host "  --help follows the argument it belongs to: after a subcommand it"
     Write-Host "  documents that subcommand, after a package name it is handed to the"
@@ -1571,7 +1670,24 @@ function Install-Package {
         [string]$PkgName
     )
 
-    if (-not $SILENT) { Write-Host -NoNewline "`r[scoopx] Installing $PkgName temporarily...                                    " }
+    # --cached-only is the read-only mode a launcher uses: answer from the cache
+    # or fail, and never enter the transaction below (it takes the global mutex
+    # and may run `scoop install`, i.e. download). A launcher that presses Enter
+    # must not wait 120 s on another run's lock or stall on the network.
+    if ($CACHED_ONLY) {
+        $parsedSpec = Get-PackageSpec -Spec $PkgSpec
+        $cachedRoot = Resolve-CachedPackageRoot -Package $parsedSpec.Name -Version $parsedSpec.Version -Arch $SCOOP_ARCH
+        if ($cachedRoot) {
+            if ($VERBOSE) { Write-Host "[verbose] --cached-only: reusing $cachedRoot" -ForegroundColor Cyan }
+            return $cachedRoot
+        }
+        Write-Host "ERROR: '$PkgSpec' is not in the scoopx cache and --cached-only was given." -ForegroundColor Red
+        Write-Host "  Cache it once without --cached-only, or drop the switch:" -ForegroundColor Yellow
+        Write-Host "    scoopx --from $PkgSpec <bin>" -ForegroundColor Yellow
+        return $null
+    }
+
+    if (-not $SILENT -and -not $JSON_OUT) { Write-Host -NoNewline "`r[scoopx] Installing $PkgName temporarily...                                    " }
     # The whole install is a transaction: the journal and the lock are taken
     # before any work, so every exit path - scoop erroring out, a download
     # timeout, a partial unpack, an exception anywhere below - is rolled back
@@ -2038,7 +2154,7 @@ function Install-Package {
         return $null
     }
 
-    if (-not $SILENT) { Write-Host -NoNewline "`r[scoopx] Package installed.                                                   " }
+    if (-not $SILENT -and -not $JSON_OUT) { Write-Host -NoNewline "`r[scoopx] Package installed.                                                   " }
     $installCompleted = $true
     return $cacheDir
     } finally {
@@ -2134,6 +2250,22 @@ function Invoke-Default {
     }
 
     # Not found as system command: treat as package name, run BIN from package
+
+    # --cached-only never installs, so a bin name that is not a package name has
+    # to resolve inside the cache instead of reaching `scoop install` (which is
+    # what `scoopx aria2c` used to do: "Couldn't find manifest for 'aria2c'").
+    # This is also what lets a launcher call `scoopx --cached-only <name>` with
+    # the name it showed the user.
+    if ($CACHED_ONLY) {
+        $cachedPoint = Find-CachedEntryPoint -Name $binName
+        if ($cachedPoint) {
+            if ($VERBOSE) { Write-Host "[verbose] --cached-only: $binName -> $($cachedPoint.Path) ($($cachedPoint.Package))" -ForegroundColor Cyan }
+            if (-not $SILENT) { Write-Host "`r[scoopx] Running $($cachedPoint.Name)...                                                   " }
+            $pointArgs = @($cachedPoint.Args) + $BIN_ARGS
+            Run-WithEnv -CacheDir $cachedPoint.Root -ScriptBlock { & $cachedPoint.Path @pointArgs }
+            exit $LASTEXITCODE
+        }
+    }
     $script:SCOOP_FROM = $pkgSpec
     $pkg = $pkgSpec
     $binToRun = $binName
@@ -2399,7 +2531,7 @@ function Invoke-BinPath {
     if (-not $cacheDir) { exit 1 }
 
     # Clear the progress line so the path is machine-readable on its own line.
-    if (-not $SILENT) { Write-Host "`r                                                                                 `r" -NoNewline }
+    if (-not $SILENT -and -not $JSON_OUT) { Write-Host "`r                                                                                 `r" -NoNewline }
 
     $manifest = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
     $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
@@ -2448,16 +2580,30 @@ function Invoke-BinPath {
 function Invoke-ListBin {
     $pkg = $script:SCOOP_FROM
     if (-not $pkg) { $pkg = $BIN }
-    if (-not $pkg) { Write-Host "ERROR: Usage: scoopx listbin <package>"; exit 1 }
+    if (-not $pkg) { Write-Host "ERROR: Usage: scoopx listbin <package> [--json]"; exit 1 }
 
     $parsed = Get-PackageSpec -Spec $pkg
     $pkgName = $parsed.Name
 
-    # Manifest lookup does not install anything.
-    $m = Get-PackageManifest -PkgName $pkgName
-    if (-not $m) { Write-Host "ERROR: Package '$pkg' not found in scoop buckets."; exit 1 }
+    # Nothing is installed here, but a cached copy is the better source: the
+    # manifest saved next to the app survives bucket changes, and the buckets
+    # junction inside the cache can be the only copy left.
+    $m = $null
+    $cacheRoot = Resolve-CachedPackageRoot -Package $pkgName
+    if ($cacheRoot) { $m = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheRoot }
+    if (-not $m) { $m = Get-PackageManifest -PkgName $pkgName }
+    if (-not $m) { Write-Host "ERROR: Package '$pkg' not found in scoop buckets or the cache."; exit 1 }
 
-    $bins = Get-ManifestBins -Manifest $m
+    $bins = @(Get-ManifestBins -Manifest $m)
+    if ($JSON_OUT) {
+        $payload = @($bins | ForEach-Object {
+            [ordered]@{ label = $_.Label; exe = $_.Exe; args = @($_.Args) }
+        })
+        if ($payload.Count -eq 0) { Write-Output '[]' }
+        else { Write-Output (@($payload) | ConvertTo-Json -Depth 4) }
+        exit 0
+    }
+
     if ($bins.Count -gt 0) {
         foreach ($binDef in $bins) {
             $argStr = if ($binDef.Args.Count -gt 0) { " " + ($binDef.Args -join ' ') } else { '' }
@@ -2925,7 +3071,9 @@ function Get-CacheEntries {
                 }
             }
         } catch {
-            Write-Host "Warning: could not read cache index: $($_.Exception.Message)" -ForegroundColor Yellow
+            # stderr, not stdout: `cache list --json` / `cache export` must stay
+            # parseable even when the derived index cannot be read.
+            [Console]::Error.WriteLine("Warning: could not read cache index: $($_.Exception.Message)")
         }
     }
 
@@ -2963,6 +3111,423 @@ function Get-CacheDirSize {
     return $sum
 }
 
+function Resolve-ScoopManifestValue {
+    # Substitute the variables a Scoop manifest is allowed to use in env_set /
+    # env_add_path, so a consumer can use the value without re-implementing
+    # Scoop's own substitution. Nothing else is touched: the string is otherwise
+    # returned verbatim, because guessing would be worse than reporting it.
+    param(
+        [string]$Value,
+        [string]$AppDir,
+        [string]$Version,
+        [string]$PersistDir,
+        [string]$BucketsDir,
+        [string]$ScoopDir
+    )
+    if (-not $Value) { return $Value }
+    $out = [string]$Value
+    # Longest first: '$persist_dir' must win over '$dir'.
+    $map = [ordered]@{
+        '$original_dir' = $AppDir
+        '$persist_dir'  = $PersistDir
+        '$bucketsdir'   = $BucketsDir
+        '$scoopdir'     = $ScoopDir
+        '$global'       = ''
+        '$dir'          = $AppDir
+        '$version'      = $Version
+    }
+    foreach ($token in $map.Keys) {
+        $replacement = $map[$token]
+        if (-not $replacement) { continue }
+        $out = $out.Replace($token, [string]$replacement)
+    }
+    $out = [Environment]::ExpandEnvironmentVariables($out)
+    return $out
+}
+
+function Get-ShimTarget {
+    # Read the target out of a shim scoopx found on disk. Two shapes exist:
+    #   shims\aria2c.shim  ->  path = "C:\...\aria2c.exe"
+    #   shims\7z.cmd       ->  @echo off / "C:\...\7z.exe" %*
+    # The .cmd form is what the copy-from-real-scoop path leaves behind, and the
+    # .shim form is what this script writes, so both have to be understood.
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $null }
+    $text = $null
+    try { $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop } catch { return $null }
+    if (-not $text) { return $null }
+    if ($text -match '(?im)^\s*path\s*=\s*"([^"]+)"') { return $Matches[1] }
+    if ($text -match '"([A-Za-z]:\\[^"]+?)"') { return $Matches[1] }
+    return $null
+}
+
+function Get-CacheEntryInventory {
+    # Everything a launcher needs to offer one cached package: its runnable entry
+    # points (manifest bins, manifest shortcuts, shims left on disk), the
+    # environment it expects, and whether those targets really exist.
+    #
+    # The manifest is read from the cache root first
+    # (<root>\apps\<pkg>\current\manifest.json) and only then from the buckets:
+    # the buckets junction can be gone after a bucket change, and a consumer has
+    # no other way to learn what a cached package can run.
+    #
+    # 'Entry points' are deduplicated by absolute path, and a bin wins over a
+    # shortcut and a shim with the same target, so a consumer does not show the
+    # same executable three times.
+    # [bool], not [switch]: `-WithSize $false` on a switch binds as $true in
+    # Windows PowerShell 5.1 (the $false becomes a positional argument), which
+    # once made `cache find` print JSON in its human view.
+    param(
+        $Entry,
+        [bool]$WithSize
+    )
+    $root = $Entry.Path
+    $key = $Entry.Key
+    $pkg = $Entry.Package
+    if (-not $pkg -and $root) { $pkg = Get-RootOwnPackage -RootKey $key -RootPath $root -IndexPackage $null }
+
+    $version = $Entry.Version
+    $arch = $Entry.Arch
+    $bucket = $null
+    $installed = $Entry.Installed
+    $appRoot = $null
+    $currentDir = $null
+    $installedOk = $false
+    if ($pkg -and $root) {
+        $appRoot = Join-Path (Join-Path $root 'apps') $pkg
+        $currentDir = Join-Path $appRoot 'current'
+        $installedOk = Test-PackageInstalled -PkgDir $appRoot
+    }
+    # Anything the index does not know (an unindexed or adopted root) is read
+    # back from the disk, because index.json is derived metadata.
+    if ($pkg -and $root -and ((-not $version) -or (-not $arch) -or (-not $bucket))) {
+        $meta = Get-CacheRootMetadata -Root $root -Package $pkg
+        if (-not $version) { $version = $meta.Version }
+        if (-not $arch) { $arch = $meta.Arch }
+        if (-not $bucket) { $bucket = $meta.Bucket }
+        if (-not $installed) { $installed = $meta.Installed }
+    }
+    # ConvertFrom-Json turns index.json's ISO date into a [datetime], whose
+    # [string] form is culture-dependent. Consumers get one format.
+    $installedText = $null
+    if ($installed) {
+        try { $installedText = ([datetime]$installed).ToString('o') } catch { $installedText = [string]$installed }
+    }
+
+    $manifest = $null
+    if ($currentDir) {
+        $localManifest = Join-Path $currentDir 'manifest.json'
+        if (Test-Path -LiteralPath $localManifest) {
+            try { $manifest = Get-Content -LiteralPath $localManifest -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $manifest = $null }
+        }
+        if (-not $manifest) { $manifest = Get-PackageManifest -PkgName $pkg -CacheDir $root }
+    }
+
+    $bins = @()
+    $shortcuts = @()
+    $shims = @()
+    $points = @()
+    $seen = @{}
+
+    if ($manifest -and $appRoot) {
+        foreach ($binDef in (Get-ManifestBins -Manifest $manifest)) {
+            $src = Resolve-PackageBinary -AppDir $appRoot -CacheDir $root -ExePath $binDef.Exe -Label $binDef.Label
+            $bins += [ordered]@{
+                label  = $binDef.Label
+                exe    = $binDef.Exe
+                path   = $src
+                args   = @($binDef.Args)
+                exists = [bool]$src
+            }
+            if (-not $src) { continue }
+            $dedupe = $src.ToLowerInvariant()
+            if ($seen.ContainsKey($dedupe)) { continue }
+            $seen[$dedupe] = $true
+            $points += [ordered]@{ label = $binDef.Label; kind = 'bin'; path = $src; args = @($binDef.Args) }
+        }
+        foreach ($sc in @($manifest.shortcuts)) {
+            if (-not $sc -or @($sc).Count -lt 2) { continue }
+            $scExe = [string]$sc[0]
+            $scLabel = [string]$sc[1]
+            if (-not $scLabel) { $scLabel = [IO.Path]::GetFileNameWithoutExtension($scExe) }
+            $src = Resolve-PackageBinary -AppDir $appRoot -CacheDir $root -ExePath $scExe -Label $null
+            $lnk = Join-Path (Join-Path $root 'shortcuts') ($scLabel + '.lnk')
+            if (-not (Test-Path -LiteralPath $lnk)) { $lnk = $null }
+            $shortcuts += [ordered]@{
+                label  = $scLabel
+                exe    = $scExe
+                path   = $src
+                lnk    = $lnk
+                exists = [bool]$src
+            }
+            if (-not $src) { continue }
+            $dedupe = $src.ToLowerInvariant()
+            if ($seen.ContainsKey($dedupe)) { continue }
+            $seen[$dedupe] = $true
+            $points += [ordered]@{ label = $scLabel; kind = 'shortcut'; path = $src; args = @() }
+        }
+    }
+
+    # Shims are a third source of runnable names (a package can ship a shim for a
+    # binary that is not in its manifest bin list). They only add entries; the
+    # manifest stays authoritative.
+    $shimDir = if ($root) { Join-Path $root 'shims' } else { $null }
+    if ($shimDir -and (Test-Path -LiteralPath $shimDir)) {
+        foreach ($f in @(Get-ChildItem -LiteralPath $shimDir -File -Force -ErrorAction SilentlyContinue)) {
+            if ($f.Extension -notin @('.shim', '.cmd', '.bat', '.exe', '.ps1')) { continue }
+            $target = if ($f.Extension -in @('.shim', '.cmd', '.bat')) { Get-ShimTarget -Path $f.FullName } else { $f.FullName }
+            $label = $f.BaseName
+            $shims += [ordered]@{
+                label  = $label
+                path   = $f.FullName
+                target = $target
+                exists = if ($target) { [bool](Test-Path -LiteralPath $target) } else { $false }
+            }
+            $shimTargetPath = if ($target) { $target } else { $f.FullName }
+            $dedupe = $shimTargetPath.ToLowerInvariant()
+            if ($seen.ContainsKey($dedupe)) { continue }
+            $seen[$dedupe] = $true
+            $points += [ordered]@{ label = $label; kind = 'shim'; path = $shimTargetPath; args = @() }
+        }
+    }
+
+    # The environment the package expects. Scoop records env_add in
+    # <root>\env_add.json during the install; env_add_path and env_set are still
+    # only in the manifest, with Scoop's own $dir/$version/$persist_dir tokens.
+    $envAddPath = @()
+    $envSet = [ordered]@{}
+    $persistDir = if ($root -and $pkg) { Join-Path (Join-Path $root 'persist') $pkg } else { $null }
+    $bucketsDir = if ($root) { Join-Path $root 'buckets' } else { $null }
+    if ($manifest) {
+        foreach ($p in @($manifest.env_add_path)) {
+            if (-not $p) { continue }
+            $resolved = Resolve-ScoopManifestValue -Value ([string]$p) -AppDir $currentDir -Version $version `
+                -PersistDir $persistDir -BucketsDir $bucketsDir -ScoopDir $root
+            if (-not $resolved) { continue }
+            if (-not [IO.Path]::IsPathRooted($resolved) -and $currentDir) { $resolved = Join-Path $currentDir $resolved }
+            # 'env_add_path: "."' is a real idiom (mpv): keep the value a consumer
+            # can put on PATH, not '<current>\.'.
+            try { $resolved = [IO.Path]::GetFullPath($resolved) } catch { }
+            if ($envAddPath -notcontains $resolved) { $envAddPath += $resolved }
+        }
+        foreach ($block in @('env_set', 'env_add')) {
+            $values = $manifest.$block
+            if (-not $values) { continue }
+            foreach ($prop in @($values.PSObject.Properties)) {
+                if (-not $prop.Name) { continue }
+                $envSet[$prop.Name] = Resolve-ScoopManifestValue -Value ([string]$prop.Value) -AppDir $currentDir -Version $version `
+                    -PersistDir $persistDir -BucketsDir $bucketsDir -ScoopDir $root
+            }
+        }
+    }
+    $rootEnvAdd = if ($root) { Join-Path $root 'env_add.json' } else { $null }
+    if ($rootEnvAdd -and (Test-Path -LiteralPath $rootEnvAdd)) {
+        try {
+            $recorded = Get-Content -LiteralPath $rootEnvAdd -Raw -ErrorAction Stop | ConvertFrom-Json
+            foreach ($prop in @($recorded.PSObject.Properties)) {
+                if (-not $prop.Name) { continue }
+                $value = if ($prop.Value -is [array]) { @($prop.Value) -join ';' } else { [string]$prop.Value }
+                $envSet[$prop.Name] = Resolve-ScoopManifestValue -Value $value -AppDir $currentDir -Version $version `
+                    -PersistDir $persistDir -BucketsDir $bucketsDir -ScoopDir $root
+            }
+        } catch { }
+    }
+    # A persisted PATH entry is only useful when it exists.
+    $envAddPath = @($envAddPath | Where-Object { Test-Path -LiteralPath $_ })
+
+    $description = $null
+    if ($manifest -and $manifest.description) { $description = [string]$manifest.description }
+
+    $inventory = [ordered]@{
+        key          = $key
+        package      = $pkg
+        version      = $version
+        arch         = $arch
+        bucket       = $bucket
+        installed    = $installedText
+        path         = $root
+        app_dir      = $currentDir
+        installed_ok = $installedOk
+        description  = $description
+        bins         = @($bins)
+        shortcuts    = @($shortcuts)
+        shims        = @($shims)
+        entry_points = @($points)
+        env_add_path = @($envAddPath)
+        env_set      = $envSet
+    }
+    if ($WithSize) { $inventory['size'] = (Get-CacheDirSize -Path $root) }
+    return $inventory
+}
+
+function Get-CachedEntryPoints {
+    # Flattened, filterable view of every runnable entry point in the cache.
+    # Used by `cache find` and by --cached-only runs that were given a bin name
+    # rather than a package name (`scoopx --cached-only aria2c`).
+    param([string]$Filter)
+    $points = @()
+    foreach ($en in @(Get-CacheEntries)) {
+        if (-not (Test-Path -LiteralPath $en.Path)) { continue }
+        if ($Filter -and ($en.Package -notlike "*$Filter*") -and ($en.Key -notlike "*$Filter*")) { continue }
+        $inv = Get-CacheEntryInventory -Entry $en
+        if (-not $inv.installed_ok) { continue }
+        foreach ($p in @($inv.entry_points)) {
+            $points += [PSCustomObject]@{
+                Name    = [string]$p.label
+                Kind    = [string]$p.kind
+                Path    = [string]$p.path
+                Args    = @($p.args)
+                Package = $inv.package
+                Version = $inv.version
+                Arch    = $inv.arch
+                Key     = $inv.key
+                Root    = $inv.path
+            }
+        }
+    }
+    return $points
+}
+
+function Find-CachedEntryPoint {
+    # Match a bin/shim/shortcut name against the cache. Exact label, exact file
+    # name with or without its extension, and exact stem; nothing fuzzy, because
+    # this decides what `--cached-only <name>` runs. Newest root wins when the
+    # same package was cached twice.
+    param([string]$Name)
+    if (-not $Name) { return $null }
+    $want = $Name
+    if ($want.EndsWith('.lnk', [StringComparison]::OrdinalIgnoreCase)) { $want = $want.Substring(0, $want.Length - 4) }
+    $wantExe = if ($want.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $want } else { "$want.exe" }
+    $wantStem = [IO.Path]::GetFileNameWithoutExtension($want)
+
+    $hits = @(Get-CachedEntryPoints | Where-Object {
+        ($_.Name -ieq $want) -or
+        ([IO.Path]::GetFileName($_.Path) -ieq $wantExe) -or
+        ([IO.Path]::GetFileNameWithoutExtension($_.Path) -ieq $wantStem) -or
+        ($_.Name -ieq $wantStem)
+    })
+    if ($hits.Count -eq 0) { return $null }
+    # Prefer a real bin, then a shortcut, then a shim: the same executable can
+    # be exposed by all three.
+    $rank = @{ 'bin' = 0; 'shortcut' = 1; 'shim' = 2 }
+    $sorted = @($hits | Sort-Object @{ Expression = { $rank[$_.Kind] } }, Package)
+    return $sorted[0]
+}
+
+function Invoke-CacheExport {
+    # One read-only call that returns everything the cache can run, for
+    # consumers that are not scoopx (DoRun's launcher).
+    #
+    # `cache list` has no paths, `listbin` reads the buckets instead of the cache
+    # and prints text, and `binpath` installs (lock, possible download) - none of
+    # them can be used to index the cache without re-implementing the layout:
+    # helper directories (7zip/lessmsi) inside apps\, reused-dependency
+    # junctions, and the two shim styles all need the same heuristics this
+    # script already owns.
+    #
+    # Size is opt-in: measuring the cache recursively costs ~600 ms for 6.7 GB,
+    # which is unacceptable for something a launcher calls on every rescan.
+    param([string]$Filter, [bool]$WithSize, [bool]$Compress)
+
+    $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
+    $rows = @()
+    foreach ($en in @(Get-CacheEntries)) {
+        $exists = Test-Path -LiteralPath $en.Path
+        if (-not $exists) { continue }
+        if ($Filter) {
+            $keyMatch = $en.Key -like "*$Filter*"
+            $pkgMatch = $en.Package -and ($en.Package -like "*$Filter*")
+            if (-not ($keyMatch -or $pkgMatch)) { continue }
+        }
+        $inv = Get-CacheEntryInventory -Entry $en -WithSize:$WithSize
+        $pointCount = @($inv.entry_points).Count
+        $status = if (-not $inv.installed_ok) { 'incomplete' }
+                  elseif (-not $en.Indexed) { 'unindexed' }
+                  elseif ($pointCount -eq 0) { 'no-entry-point' }
+                  else { 'cached' }
+        $row = [ordered]@{
+            key          = $inv.key
+            package      = $inv.package
+            version      = $inv.version
+            arch         = $inv.arch
+            bucket       = $inv.bucket
+            status       = $status
+            indexed      = [bool]$en.Indexed
+            installed    = $inv.installed
+            path         = $inv.path
+            app_dir      = $inv.app_dir
+            description  = $inv.description
+            bins         = @($inv.bins)
+            shortcuts    = @($inv.shortcuts)
+            shims        = @($inv.shims)
+            entry_points = @($inv.entry_points)
+            env_add_path = @($inv.env_add_path)
+            env_set      = $inv.env_set
+        }
+        if ($WithSize) { $row['size'] = $inv.size }
+        $rows += $row
+    }
+    $rows = @($rows | Sort-Object { $_.package }, { $_.version })
+
+    $binCount = 0; $shortcutCount = 0; $pointCount = 0
+    foreach ($r in $rows) {
+        $binCount += @($r.bins).Count
+        $shortcutCount += @($r.shortcuts).Count
+        $pointCount += @($r.entry_points).Count
+    }
+
+    $doc = [ordered]@{
+        version      = 1
+        tool         = 'scoopx'
+        tool_version = $VERSION
+        generated    = (Get-Date).ToString('o')
+        data_root    = $SCOOPX_DATA
+        cache_root   = $cacheRoot
+        counts       = [ordered]@{
+            entries      = @($rows).Count
+            bins         = $binCount
+            shortcuts    = $shortcutCount
+            entry_points = $pointCount
+        }
+        entries      = @($rows)
+    }
+    Write-Output ($doc | ConvertTo-Json -Depth 10 -Compress:$Compress)
+}
+
+function Invoke-CacheFind {
+    # `scoopx cache find <name> [--json]`: which cached package provides this
+    # bin/shim/shortcut? The answer is what makes
+    # `scoopx --cached-only <name>` possible without knowing the package.
+    param([string]$Name, [bool]$AsJson)
+    if (-not $Name) {
+        Write-Host "Usage: scoopx cache find <name> [--json]"
+        exit 1
+    }
+    $all = @(Get-CachedEntryPoints)
+    $want = $Name
+    if ($want.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $want = $want.Substring(0, $want.Length - 4) }
+    $hits = @($all | Where-Object {
+        ($_.Name -ieq $Name) -or ($_.Name -ieq $want) -or
+        ([IO.Path]::GetFileNameWithoutExtension($_.Path) -ieq $want)
+    })
+
+    if ($AsJson) {
+        $payload = @($hits | Select-Object Name, Kind, Path, @{ Name = 'Args'; Expression = { @($_.Args) } },
+            Package, Version, Arch, Key, Root)
+        if ($payload.Count -eq 0) { Write-Output '[]' }
+        elseif ($payload.Count -eq 1) { Write-Output ('[' + ($payload[0] | ConvertTo-Json -Depth 5) + ']') }
+        else { $payload | ConvertTo-Json -Depth 5 }
+    } elseif ($hits.Count -eq 0) {
+        Write-Host "Not found in cache: $Name"
+    } else {
+        foreach ($h in @($hits | Sort-Object Package, Name)) {
+            Write-Host ("  {0}  [{1}]  {2} {3}" -f $h.Path, $h.Kind, $h.Package, $h.Version)
+        }
+    }
+    if ($hits.Count -eq 0) { exit 1 }
+    exit 0
+}
+
 function Invoke-CacheList {
     # The single listing renderer for every cache view: `scoopx cache` (no
     # subcommand) and `scoopx cache list [pkg]`. There used to be two (`cached`
@@ -2994,7 +3559,9 @@ function Invoke-CacheList {
             package   = $(if ($en.Package) { $en.Package } else { '?' })
             version   = $(if ($en.Version) { $en.Version } else { '?' })
             arch      = $(if ($en.Arch) { $en.Arch } else { '?' })
-            size      = (Get-CacheDirSize -Path $en.Path)
+            # Measuring a root walks it recursively (~600 ms for a 6.7 GB cache),
+            # so --no-size exists for callers that poll this list.
+            size      = $(if ($NO_SIZE) { $null } else { (Get-CacheDirSize -Path $en.Path) })
             status    = $status
             installed = $installedStr
             key       = $en.Key
@@ -3015,6 +3582,9 @@ function Invoke-CacheList {
         if ($payload.Count -eq 0) { Write-Output '[]' }
         elseif ($payload.Count -eq 1) { Write-Output ('[' + ($payload[0] | ConvertTo-Json -Depth 4) + ']') }
         else { $payload | ConvertTo-Json -Depth 4 }
+        # Same exit code as the human view: a filter that matched nothing is a
+        # miss in both, otherwise a script cannot tell the two apart.
+        if ($Filter -and $payload.Count -eq 0) { exit 1 }
         return
     }
 
@@ -3027,10 +3597,15 @@ function Invoke-CacheList {
 
     Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5,-13} {6}" -f 'PACKAGE', 'VERSION', 'ARCH', 'SIZE', 'STATUS', 'CACHED', 'KEY')
     foreach ($r in @($rows | Sort-Object package, version, arch)) {
-        Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5,-13} {6}" -f $r.package, $r.version, $r.arch, "$([math]::Round($r.size/1MB,1)) MB", $r.status, $r.installed, $r.key)
+        $sizeText = if ($null -eq $r.size) { '?' } else { "$([math]::Round($r.size/1MB,1)) MB" }
+        Write-Host ("  {0,-22} {1,-14} {2,-7} {3,8}  {4,-10} {5,-13} {6}" -f $r.package, $r.version, $r.arch, $sizeText, $r.status, $r.installed, $r.key)
     }
 
     $cachedCount = @($rows | Where-Object { $_.status -eq 'cached' }).Count
+    if ($NO_SIZE) {
+        Write-Host "`nTotal: $cachedCount cached, $($rows.Count) entries (size not measured)"
+        return
+    }
     $totalSize = ($rows | Measure-Object -Property size -Sum).Sum
     Write-Host "`nTotal: $cachedCount cached, $($rows.Count) entries, $([math]::Round($totalSize/1MB,1)) MB"
 }
@@ -3258,6 +3833,8 @@ function Invoke-Cache {
     # One entry point for every cache view, with exactly one spelling per action:
     #   scoopx cache                -> list (the default view)
     #   scoopx cache list [pkg]     -> same list, optionally filtered
+    #   scoopx cache export [pkg]   -> JSON inventory with paths, args and env
+    #   scoopx cache find <name>    -> which cached package provides this bin
     #   scoopx cache verify [--fix] -> diff the roots on disk against index.json
     #   scoopx cache purge [pkg]    -> delete a root (or all of them)
     # There is no `cache <pkg>` shorthand: a bare package name used to mean
@@ -3271,6 +3848,16 @@ function Invoke-Cache {
         return
     }
 
+    if ($Subcommand -eq 'export') {
+        Invoke-CacheExport -Filter $Target -WithSize:$SIZE_REQUESTED -Compress:$JSON_COMPRESS
+        return
+    }
+
+    if ($Subcommand -eq 'find') {
+        Invoke-CacheFind -Name $Target -AsJson $JSON_OUT
+        return
+    }
+
     if ($Subcommand -eq 'purge') {
         # Purging deletes roots another run may be installing into, and a
         # concurrent `verify --fix` re-indexes the same ones. Serialise.
@@ -3280,7 +3867,7 @@ function Invoke-Cache {
     }
 
     Write-Host "Unknown subcommand: $Subcommand"
-    Write-Host "Usage: scoopx cache [list|purge|verify] [package]"
+    Write-Host "Usage: scoopx cache [list|export|find|purge|verify] [package]"
     exit 1
 }
 
@@ -3364,11 +3951,29 @@ $SCOOP_NO_UPDATE = $true; $SCOOP_ARCH = $null
 $PACKAGE = $null; $BIN = $null; $BIN_ARGS = @(); $SHORTCUT = $null
 $SYSTEM_LINKS = $false; $DRY_RUN = $false
 $SUBCOMMAND = $null; $SUBCOMMAND_ARG = $null; $SUBCOMMAND_ARG2 = $null
+# --cached-only: answer from the cache or fail; never install, never download.
+# --no-size / --size: measuring a root is a recursive walk, opt-in for export.
+# --compress: single-line JSON, for consumers that do not pretty-print it.
+$CACHED_ONLY = $false; $NO_SIZE = $false; $SIZE_REQUESTED = $false; $JSON_COMPRESS = $false
 
 $allArgs = $args
 $i = 0
+# Two ways out of the option parser, so the arguments after the binary are
+# never mistaken for scoopx options:
+#   `scoopx jq -- -n . --verbose`  everything after `--` is the bin's;
+#   `scoopx jq -n . --verbose`     the same, because once the bin is known
+#                                  nothing else on the line belongs to scoopx.
+# scoopx's own options therefore go *before* the binary
+# (`scoopx --verbose --from 7zip 7z ...`).
+$argsOnly = $false
 while ($i -lt $allArgs.Count) {
     $arg = $allArgs[$i]
+    if ($argsOnly) { $BIN_ARGS += $arg; $i++; continue }
+    if ($arg -eq '--') {
+        # End of options: from here on every argument is the program's, even
+        # one that looks like a subcommand or a scoopx flag.
+        $argsOnly = $true; $i++; continue
+    }
     if ($arg -eq 'cache') {
         $SUBCOMMAND = 'cache'; $i++
         if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') {
@@ -3376,11 +3981,11 @@ while ($i -lt $allArgs.Count) {
             if ($SUBCOMMAND_ARG -eq 'info') {
                 # `cache info` was a second renderer of the same listing.
                 $SUBCOMMAND_ARG = 'list'
-            } elseif ($SUBCOMMAND_ARG -notin @('list', 'purge', 'verify')) {
+            } elseif ($SUBCOMMAND_ARG -notin @('list', 'export', 'find', 'purge', 'verify')) {
                 # No `cache <pkg>` shorthand: it used to mean `purge`, so
                 # `scoopx cache 7zip` silently deleted the cache root.
                 Write-Host "ERROR: unknown cache subcommand '$SUBCOMMAND_ARG'."
-                Write-Host "Usage: scoopx cache [list|purge|verify] [package]"
+                Write-Host "Usage: scoopx cache [list|export|find|purge|verify] [package]"
                 exit 1
             } elseif ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') {
                 $SUBCOMMAND_ARG2 = $allArgs[$i]; $i++
@@ -3411,6 +4016,14 @@ while ($i -lt $allArgs.Count) {
     if ($arg -eq '--no-cache' -or $arg -eq '-k') { $NO_CACHE = $true; $i++; continue }
     if ($arg -eq '--verbose') { $VERBOSE = $true; $i++; continue }
     if ($arg -eq '--isolated') { $ISOLATED = $true; $i++; continue }
+    if ($arg -eq '--cached-only') { $CACHED_ONLY = $true; $i++; continue }
+    if ($arg -eq '--version' -or $arg -eq '-V') { Show-Version; exit 0 }
+    if ($arg -eq '--data-dir') {
+        $i++
+        if ($i -ge $allArgs.Count) { Write-Host "ERROR: --data-dir needs a path"; exit 1 }
+        $SCOOPX_DATA = $allArgs[$i]; $i++; continue
+    }
+    if ($arg -like '--data-dir=*') { $SCOOPX_DATA = $arg.Substring(11); $i++; continue }
     if ($arg -eq '--deps') {
         $i++
         if ($i -lt $allArgs.Count -and ($allArgs[$i] -in @('real', 'none', 'scoopx'))) {
@@ -3429,6 +4042,9 @@ while ($i -lt $allArgs.Count) {
     }
     if ($arg -eq '--fix') { $CACHE_FIX = $true; $i++; continue }
     if ($arg -eq '--json') { $JSON_OUT = $true; $i++; continue }
+    if ($arg -eq '--compress') { $JSON_COMPRESS = $true; $i++; continue }
+    if ($arg -eq '--no-size') { $NO_SIZE = $true; $i++; continue }
+    if ($arg -eq '--size') { $SIZE_REQUESTED = $true; $i++; continue }
     if ($arg -eq '--system') { $SYSTEM_LINKS = $true; $i++; continue }
     if ($arg -eq '--dry-run') { $DRY_RUN = $true; $i++; continue }
     if ($arg -eq '--help' -or $arg -eq '-h') {
@@ -3440,7 +4056,7 @@ while ($i -lt $allArgs.Count) {
             $topic = $SUBCOMMAND
             # `cache list|purge|verify --help` documents that action, not the
             # whole cache namespace.
-            if ($SUBCOMMAND -eq 'cache' -and ($SUBCOMMAND_ARG -in @('list', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG }
+            if ($SUBCOMMAND -eq 'cache' -and ($SUBCOMMAND_ARG -in @('list', 'export', 'find', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG }
             Show-Help -Command $topic
             exit 0
         }
@@ -3465,8 +4081,25 @@ while ($i -lt $allArgs.Count) {
     # `scoopx shortcut <pkg> <shortcut> [args...]`: the second positional is the
     # shortcut name, everything after it is passed to the shortcut.
     if ($SUBCOMMAND -eq 'shortcut' -and $BIN -and -not $SHORTCUT) { $SHORTCUT = $arg; $i++; continue }
-    if (-not $BIN) { $BIN = $arg; $i++; continue }
+    if (-not $BIN) {
+        # The first positional is the binary being run. From here on the line
+        # belongs to it, so a later `cache`, `help` or `--verbose` reaches the
+        # program instead of being taken as a scoopx keyword.
+        # Subcommands are the exception: their positionals are scoopx's own, so
+        # `scoopx binpath 7zip 7zfm --json` and `scoopx cache export 7zip --json`
+        # keep parsing options after the package name.
+        $BIN = $arg; $i++
+        if (-not $SUBCOMMAND) { $argsOnly = $true }
+        continue
+    }
     $BIN_ARGS += $arg; $i++
+}
+
+# `scoopx cache --json export`: the action can arrive after the options, so it
+# was collected as the "binary" instead of as the cache action.
+if ($SUBCOMMAND -eq 'cache' -and -not $SUBCOMMAND_ARG -and $BIN -and
+    ($BIN -in @('list', 'export', 'find', 'purge', 'verify'))) {
+    $SUBCOMMAND_ARG = $BIN; $BIN = $null; $BIN_ARGS = @()
 }
 
 if ($VERBOSE) { Write-Host "[verbose] BIN='$BIN'" -ForegroundColor Yellow }
@@ -3488,7 +4121,7 @@ switch ($SUBCOMMAND) {
             # cache list --json 7zip: the options are consumed anywhere in the
             # line, so the filter can arrive after them in $BIN.
             $target = $SUBCOMMAND_ARG2
-            if (-not $target -and ($SUBCOMMAND_ARG -eq 'list') -and $BIN) { $target = $BIN }
+            if (-not $target -and ($SUBCOMMAND_ARG -in @('list', 'export', 'find')) -and $BIN) { $target = $BIN }
             Invoke-Cache -Subcommand $SUBCOMMAND_ARG -Target $target
         }
         exit $LASTEXITCODE
@@ -3498,7 +4131,7 @@ switch ($SUBCOMMAND) {
         # `help cache` documents the namespace.
         $topic = $SUBCOMMAND_ARG
         if (-not $topic -and $BIN) { $topic = $BIN }
-        if ($topic -eq 'cache' -and $SUBCOMMAND_ARG2 -and ($SUBCOMMAND_ARG2 -in @('list', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG2 }
+        if ($topic -eq 'cache' -and $SUBCOMMAND_ARG2 -and ($SUBCOMMAND_ARG2 -in @('list', 'export', 'find', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG2 }
         Show-Help -Command $topic; exit 0
     }
     'shortcut' { Invoke-Shortcut; exit $LASTEXITCODE }

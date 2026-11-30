@@ -191,7 +191,8 @@ folder. So all of it serialises on one named mutex,
 | `cache purge` (single package and whole cache) | yes |
 | `cache verify --fix` | yes |
 | `links fix` (not `check`, and not `--dry-run`) | yes |
-| `cache list`, `binpath`, `hasbin`, `listbin` (read-only) | no |
+| `cache list`, `cache export`, `cache find`, `binpath`, `hasbin`, `listbin` (read-only) | no |
+| any run with `--cached-only` | no (never installs) |
 
 The lock is reentrant on the same thread (callers nest), waits up to 120 s and
 throws a clear error instead of corrupting state, and is released on every
@@ -316,9 +317,11 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `scoopx shortcut <pkg> [sc[.lnk]]` | List the manifest's shortcuts and run the chosen one, or run the named one directly. |
 | `scoopx binpath <pkg> [bin] [--json]` | Print the absolute path of a bin (installs into the cache, executes nothing). |
 | `scoopx links [check\|fix] [--dry-run] [--json] [--system]` | Audit the `.lnk` files scoopx owns; `fix` rewrites dead/drifting targets and moves stray links out of the real menus. |
-| `scoopx listbin <pkg>` | Print `bin` entries from the manifest (no install). |
+| `scoopx listbin <pkg> [--json]` | Print `bin` entries from the manifest (no install); the cached manifest is preferred. |
 | `scoopx hasbin [--from <pkg>] [bin]` | Test whether a binary/package exists; exit code only. |
-| `scoopx cache [list] [filter] [--json]` | List cached applications and disk usage (the default view). |
+| `scoopx cache [list] [filter] [--json] [--no-size]` | List cached applications and disk usage (the default view). |
+| `scoopx cache export [filter] [--size] [--compress]` | JSON inventory of every runnable entry point (bins, shortcuts, shims) with absolute paths, args and the package's environment. Read-only, offline, no lock. |
+| `scoopx cache find <name> [--json]` | Which cached package provides this bin/shim/shortcut. |
 | `scoopx cache purge [pkg]` | Remove all cached packages, or one package (matched in the index and on disk). |
 | `scoopx cache verify [--fix]` | Validate cache roots against the disk; `--fix` removes broken roots and re-indexes usable ones. |
 | `scoopx help [command] [action]` | Help for one command or one cache action; same as `scoopx <command> --help`. |
@@ -336,10 +339,16 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `-u`, `--no-update-scoop` | Do not self-update Scoop during install (default on). |
 | `-a`, `--arch <arch>` | Force `64bit`, `32bit` or `arm64`. |
 | `--isolated` | Do not reuse the real `apps`, `persist` or download cache. Implies `--deps none` unless `--deps` is given. |
+| `--cached-only` | Answer from the cache or fail. No install, no download, no install lock; a bin name is resolved inside the cache as well. |
+| `--version`, `-V` | Print the version and exit. |
+| `--data-dir <path>` | Use another data root (also `$env:SCOOPX_DATA`). |
 | `--keep` | Keep the cache directory after the run (debugging). Also stops a failed run from deleting the root it created. |
 | `-q`, `--silent` | Suppress progress output. |
 | `--verbose` | Print cache decisions and install steps. |
-| `--json` | Machine-readable output for `cache` / `binpath` / `links check`. |
+| `--json` | Machine-readable output for `cache` / `binpath` / `links check` / `listbin` / `cache find`. |
+| `--no-size` | With `cache list`: skip the recursive size walk. |
+| `--size` | With `cache export`: add a per-root `size`. |
+| `--compress` | With `cache export`: single-line JSON. |
 | `--fix` | With `cache verify`: remove broken roots and re-index usable ones; with `links`: rewrite/relocate broken links. |
 | `--dry-run` | With `links fix`: show the plan without changing anything. |
 | `--system` | With `links`: include the real Start Menu and Desktop in the scan. |

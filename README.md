@@ -63,9 +63,10 @@ scoopx --from <package> <bin|shortcut>[.lnk] [args...]
 scoopx shortcut <package> [shortcut[.lnk]] [args...]
 scoopx binpath <package> [bin] [--json]
 scoopx links [check|fix] [--dry-run] [--json] [--system]
-scoopx listbin <package>
+scoopx listbin <package> [--json]
 scoopx hasbin [--from <package>] [binary]
-scoopx cache [list|purge|verify] [package]
+scoopx cache [list|export|find|purge|verify] [package]
+scoopx --version
 ```
 
 ### Commands
@@ -79,9 +80,11 @@ scoopx cache [list|purge|verify] [package]
 | `shortcut <pkg> [sc[.lnk]]` | List the shortcuts a package would install, and choose one to run — or run the named one directly. |
 | `binpath <pkg> [bin] [--json]` | Print the absolute path of a bin inside the package (installs into the cache, runs nothing). |
 | `links [check\|fix] [--dry-run] [--json] [--system]` | Audit the shortcuts scoopx owns: dead targets, targets pointing into another package's cache root, and links left in the real Start Menu/Desktop. `fix` rewrites/relocates them. |
-| `listbin <pkg>` | List `bin` entries from the package manifest (no install performed). |
+| `listbin <pkg> [--json]` | List `bin` entries from the package manifest (no install performed). The cached manifest is preferred over the buckets. |
 | `hasbin [--from <pkg>] [bin]` | Check whether a binary exists. Prints a result and sets the exit code. |
-| `cache [list] [pkg] [--json]` | List cached applications and disk usage (the default view); `--json` for scripts. |
+| `cache [list] [pkg] [--json] [--no-size]` | List cached applications and disk usage (the default view); `--json` for scripts. |
+| `cache export [pkg] [--size] [--compress]` | JSON inventory of everything the cache can run: every bin, shortcut and shim with its absolute path, args, and the `env_add_path` / `env_set` the package expects. Read-only, offline, no lock. |
+| `cache find <name> [--json]` | Reverse lookup: which cached package provides this bin/shim/shortcut. |
 | `cache purge` | Remove the whole cache. |
 | `cache purge <pkg>` | Remove one package from the cache (matched in the index or on disk). |
 | `cache verify [--fix]` | Check cache integrity; `--fix` removes broken roots and re-indexes usable ones. |
@@ -98,14 +101,56 @@ scoopx cache [list|purge|verify] [package]
 | `-u`, `--no-update-scoop` | Do not update Scoop before installing. |
 | `-a`, `--arch <arch>` | Force an architecture (`64bit`, `32bit`, `arm64`). |
 | `--isolated` | Do not reuse the system Scoop `apps` / `persist` / download cache. Implies `--deps none` unless `--deps` is given. |
+| `--cached-only` | Use the cache or fail: never install, never download, never take the install lock. A bin name is also resolved inside the cache, so `scoopx --cached-only aria2c` works without `--from`. |
+| `--version`, `-V` | Print the scoopx version and exit. |
+| `--data-dir <path>` | Use another data root instead of `%LOCALAPPDATA%\scoopx` (also settable with `$env:SCOOPX_DATA`). |
 | `--silent`, `-q` | Suppress progress output. |
 | `--keep` | Keep the cache directory after the run. |
 | `--verbose` | Verbose diagnostics. |
-| `--json` | With `cache` / `binpath` / `links check`: machine-readable output. |
+| `--json` | With `cache` / `binpath` / `links check` / `listbin` / `cache find`: machine-readable output. |
+| `--no-size` | With `cache list`: skip the recursive size walk. |
+| `--size` | With `cache export`: add a per-root `size` (off by default). |
+| `--compress` | With `cache export`: emit a single line. |
 | `--fix` | With `cache verify`: delete broken entries; with `links`: rewrite broken links. |
 | `--dry-run` | With `links fix`: show what would change, modify nothing. |
 | `--system` | With `links`: also scan the real Start Menu and Desktop. |
 | `--help`, `-h` | Show help. |
+
+### Indexing the cache from another tool
+
+A launcher (DoRun) or a script should not walk `%LOCALAPPDATA%\scoopx\cache`
+itself: the layout needs scoopx's own heuristics (helper directories such as
+`7zip`/`lessmsi` inside `apps\`, reused-dependency junctions, two shim styles),
+and a plain directory scan loses the environment a package expects.
+
+```powershell
+# One read-only, offline call. No lock, no install, no index write.
+$inventory = scoopx cache export --json | ConvertFrom-Json
+
+foreach ($entry in $inventory.entries) {
+    foreach ($point in $entry.entry_points) {
+        # $point.label  $point.kind  $point.path  $point.args
+        # $entry.package $entry.version $entry.description
+        # $entry.env_add_path  $entry.env_set
+    }
+}
+```
+
+`entry_points` is the deduplicated union of `bins`, `shortcuts` and `shims`, so
+one executable is not listed three times. `status` is `cached`, `unindexed`,
+`incomplete` (failed-install residue) or `no-entry-point`. `env_set` and
+`env_add_path` already have Scoop's `$dir` / `$version` / `$persist_dir` tokens
+expanded, so they can be applied to a child process as they are.
+
+To run something from the inventory without risking an install:
+
+```powershell
+scoopx --cached-only aria2c --version      # bin name, resolved inside the cache
+scoopx --cached-only --from mpv mpv        # package + bin/shortcut
+```
+
+`--cached-only` never takes the install lock and never reaches `scoop install`,
+so a launcher can press Enter without waiting on another run or on the network.
 
 ### Package specs (`--from`)
 
