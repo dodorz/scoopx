@@ -63,6 +63,7 @@ scoopx --from <package> <bin|shortcut>[.lnk] [args...]
 scoopx shortcut <package> [shortcut[.lnk]] [args...]
 scoopx binpath <package> [bin] [--json]
 scoopx links [check|fix] [--dry-run] [--json] [--system]
+scoopx repair [--json]
 scoopx listbin <package> [--json]
 scoopx hasbin [--from <package>] [binary]
 scoopx cache [list|export|find|purge|verify] [package]
@@ -80,6 +81,7 @@ scoopx --version
 | `shortcut <pkg> [sc[.lnk]]` | List the shortcuts a package would install, and choose one to run — or run the named one directly. |
 | `binpath <pkg> [bin] [--json]` | Print the absolute path of a bin inside the package (installs into the cache, runs nothing). |
 | `links [check\|fix] [--dry-run] [--json] [--system]` | Audit the shortcuts scoopx owns: dead targets, targets pointing into another package's cache root, and links left in the real Start Menu/Desktop. `fix` rewrites/relocates them. |
+| `repair [--json]` | Put back the real `Start Menu\Programs\Scoop Apps` folder after a run was killed while it was redirected. Every install repairs this before it starts; the command is for when the Start Menu lost its Scoop entries and no install has run since. |
 | `listbin <pkg> [--json]` | List `bin` entries from the package manifest (no install performed). The cached manifest is preferred over the buckets. |
 | `hasbin [--from <pkg>] [bin]` | Check whether a binary exists. Prints a result and sets the exit code. |
 | `cache [list] [pkg] [--json] [--no-size]` | List cached applications and disk usage (the default view); `--json` for scripts. |
@@ -255,8 +257,8 @@ scoopx cache purge
 
 1. The package spec is normalized and hashed into `package/version/arch` (first 16 hex chars of the SHA-256).
 2. A private Scoop root is created at `%LOCALAPPDATA%\scoopx\cache\<hash>`. Its `apps` folder is always a real directory; `buckets` gets one junction per real bucket, and `persist` / the download `cache` are junctioned to your real Scoop unless `--isolated` is given.
-3. `scoop install` runs inside that private root, so it sees the shared buckets without changing your main installation. A package that is already installed in your real Scoop is copied in instead of downloaded again.
-4. Scoop's install-time side effects stay out of your real installation: its `Start Menu\Programs\Scoop Apps` folder is redirected into the cache while the install runs, shortcuts an installer drops on the Desktop are moved into `<hash>\shortcuts`, and `HKCU\Environment` / `PATH` changes are undone.
+3. The archives are downloaded first (`scoop download`), then `scoop install` runs inside that private root, so it sees the shared buckets without changing your main installation. A package that is already installed in your real Scoop is copied in instead of downloaded again. Downloading first matters because step 4 moves a real folder: it must not stay moved for the length of a download.
+4. Scoop's install-time side effects stay out of your real installation: its `Start Menu\Programs\Scoop Apps` folder is redirected into the cache **only once the download is done** and put back immediately afterwards (a failed download leaves the folder untouched, and `scoopx repair` puts it back if a run was killed mid-way), shortcuts an installer drops on the Desktop are moved into `<hash>\shortcuts`, and `HKCU\Environment` / `PATH` changes are undone.
 5. The requested binary (or shortcut) is executed with your arguments — a package with a single bin runs it directly, ambiguous ones show a picker — and its exit code is propagated.
 6. The runtime state is cleaned up; the install itself stays cached for the next run.
 

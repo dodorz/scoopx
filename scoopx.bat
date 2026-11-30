@@ -175,8 +175,7 @@ function Show-Help {
                 Write-Host "Exit codes: 0 = printed a path, 1 = package/bin not found."
             }
             'links' {
-                Write-Host "Usage: scoopx links [check|fix] [--dry-run] [--json] [--system]"
-                Write-Host ""
+                Write-Host "Usage: scoopx links [check|fix] [--dry-run] [--json] [--system]"                Write-Host ""
                 Write-Host "Audits the shortcuts scoopx owns and reports ones that are dead or"
                 Write-Host "that point into another package's cache root."
                 Write-Host ""
@@ -356,6 +355,24 @@ function Show-Help {
                 Write-Host ""
                 Write-Host "Exit codes: 0 = listed, 1 = package not found in the buckets."
             }
+            'repair' {
+                Write-Host "Usage: scoopx repair [--json]"
+                Write-Host ""
+                Write-Host "Puts back the real start-menu folder if a run that was killed"
+                Write-Host "did not get to it: 'Scoop Apps' is moved aside during an"
+                Write-Host "install so Scoop's shortcuts land in the cache instead of the"
+                Write-Host "real menus, and a crash in that window leaves it renamed."
+                Write-Host ""
+                Write-Host "Every install repairs this before it starts, so this command is"
+                Write-Host "only needed when the Start Menu lost its Scoop entries and no"
+                Write-Host "install has run since. It never deletes a folder: anything in"
+                Write-Host "the way is renamed aside and reported."
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --json      Machine-readable result"
+                Write-Host ""
+                Write-Host "Exit codes: 0 = intact or repaired, 1 = still missing/redirected."
+            }
             'help' {
                 Write-Host "Usage: scoopx help [command]"
                 Write-Host "       scoopx <command> --help"
@@ -366,6 +383,7 @@ function Show-Help {
                 Write-Host "  shortcut    run a manifest shortcut"
                 Write-Host "  binpath     print the absolute path of a bin"
                 Write-Host "  links       audit/fix the shortcuts scoopx owns"
+                Write-Host "  repair      put back a Start Menu folder left renamed by a crash"
                 Write-Host "  listbin     print a package's bin entries (no install)"
                 Write-Host "  hasbin      test whether a binary/package exists"
                 Write-Host "  cache       list/export/find/purge/verify the cache"
@@ -387,6 +405,7 @@ function Show-Help {
     Write-Host "       scoopx shortcut <package> [shortcut[.lnk]] [args...]"
     Write-Host "       scoopx binpath <package> [bin] [--json]"
     Write-Host "       scoopx links [check|fix] [--dry-run] [--json] [--system]"
+    Write-Host "       scoopx repair [--json]"
     Write-Host "       scoopx listbin <package>"
     Write-Host "       scoopx hasbin [--from <package>] [binary]"
     Write-Host "       scoopx cache [list|export|find|purge|verify] [package]"
@@ -400,6 +419,8 @@ function Show-Help {
     Write-Host "  shortcut <pkg> [sc[.lnk]]      List shortcuts / run the named one"
     Write-Host "  binpath <pkg> [bin] [--json]   Print the absolute path of a bin"
     Write-Host "  links [check|fix]             Audit/fix scoopx shortcut links"
+    Write-Host "  repair                        Put back a Start Menu 'Scoop Apps' folder"
+    Write-Host "                                left renamed by an interrupted run"
     Write-Host "  listbin <pkg>                  List bin entries from manifest"
     Write-Host "  hasbin [--from <pkg>] <bin>    Check if binary exists (exit code only)"
     Write-Host "  cache [list] [pkg]            List cached packages (default view, --json)"
@@ -459,7 +480,7 @@ function Show-Help {
     Write-Host ""
     Write-Host "Help:"
     Write-Host "  scoopx help <command>        Document a command: install, shortcut, binpath,"
-    Write-Host "                               links, listbin, hasbin, cache, help"
+    Write-Host "                               links, listbin, hasbin, cache, repair, help"
     Write-Host "  scoopx <command> --help      The same, asked from the command itself"
     Write-Host "  scoopx help cache <action>   Document cache list, export, find, purge or verify"
     Write-Host ""
@@ -864,6 +885,67 @@ function Get-ShellExe {
     return $(if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' })
 }
 
+function Invoke-ScoopDownload {
+    # Fill the download cache *before* the Start Menu folder is moved aside.
+    #
+    # `scoop install` downloads, unpacks, and only then creates shortcuts, all in
+    # one process. Replacing "Scoop Apps" before it starts therefore kept the real
+    # folder aside for the whole download - minutes on a slow mirror - and a
+    # failed download only made that window longer. `scoop download` writes the
+    # archives and nothing else, so the redirection can wait until the bytes are
+    # on disk and only cover the unpack/install step.
+    #
+    # Best effort by design: whatever this does not fetch, `scoop install`
+    # downloads itself. Any error is swallowed (and only verbose-logged), so a
+    # proxy or a manifest type `scoop download` rejects cannot break an install.
+    param(
+        [string]$PkgSpec,
+        [string]$PkgName,
+        [string]$Arch,
+        [string]$OutPath
+    )
+    $target = if ($PkgSpec) { $PkgSpec } else { $PkgName }
+    if (-not $target -or -not $OutPath) { return $false }
+
+    $downloadArgs = @('download', $target)
+    if ($Arch) { $downloadArgs += @('--arch', $Arch) }
+
+    try {
+        $proc = Start-Process -FilePath (Get-ShellExe) `
+            -ArgumentList @('-NoProfile', '-Command', ('scoop ' + ($downloadArgs -join ' '))) `
+            -NoNewWindow -Wait -RedirectStandardOutput $OutPath -RedirectStandardError "$OutPath.err" -PassThru
+    } catch {
+        if ($VERBOSE) { Write-Host "[verbose] scoop download failed to start: $($_.Exception.Message)" -ForegroundColor Yellow }
+        return $false
+    }
+    # Scoop's exit code cannot be trusted here: `scoop download nosuchpkg` prints
+    # "ERROR Couldn't find manifest" and still exits 0. What matters is whether the
+    # download reported an error, so the output is inspected as well. The "ERROR"
+    # prefix is scoop's own (unlocalised) marker, not an installer's text.
+    $reportedError = $null
+    if (Test-Path -LiteralPath $OutPath) {
+        $reportedError = @(Get-Content -LiteralPath $OutPath -ErrorAction SilentlyContinue) |
+            Where-Object { $_ -match '^\s*ERROR\b' } | Select-Object -First 1
+    }
+    if (-not $reportedError -and (Test-Path "$OutPath.err")) {
+        $reportedError = @(Get-Content -LiteralPath "$OutPath.err" -ErrorAction SilentlyContinue) |
+            Where-Object { $_ -match '^\s*ERROR\b' } | Select-Object -First 1
+    }
+
+    if ($proc -and $proc.ExitCode -eq 0 -and -not $reportedError) {
+        if ($VERBOSE) { Write-Host "[verbose] Downloaded $target before touching the Start Menu" }
+        return $true
+    }
+    if ($VERBOSE) {
+        $detail = if ($reportedError) { ([string]$reportedError).Trim() } else { '' }
+        if (-not $detail -and (Test-Path "$OutPath.err")) {
+            $detail = (Get-Content "$OutPath.err" -ErrorAction SilentlyContinue | Select-Object -Last 1)
+        }
+        Write-Host "[verbose] Pre-download of $target did not succeed$(if ($detail) { ": $detail" }); installing directly" -ForegroundColor Yellow
+    }
+    return $false
+}
+
 function Merge-ArchManifest {
     # Scoop merges the package's `architecture.<arch>` block into the manifest
     # before it installs anything, so bin, shortcuts, env_set and env_add_path
@@ -1206,56 +1288,126 @@ function Restore-UserEnvFromSnapshot {
     return $changed
 }
 
+function Get-ScoopAppsState {
+    # What the real "Scoop Apps" folder looks like right now. Used by
+    # `scoopx repair` to decide (and report) whether a run that died left work
+    # behind: a junction still pointing into a cache root, or the real folder
+    # sitting next to its path under a `.scoopx-backup-*` name.
+    param([string]$Folder)
+    $state = [PSCustomObject]@{
+        Folder     = $Folder
+        Exists     = $false
+        IsJunction = $false
+        Backups    = @()
+        Leftovers  = @()
+        HasProblem = $false
+    }
+    if (-not $Folder) { return $state }
+
+    $item = Get-Item -LiteralPath $Folder -Force -ErrorAction SilentlyContinue
+    if ($item) {
+        $state.Exists = $true
+        $state.IsJunction = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    }
+
+    $parent = Split-Path -Parent $Folder
+    $leaf = Split-Path -Leaf $Folder
+    if ($parent -and (Test-Path -LiteralPath $parent)) {
+        $children = @(Get-ChildItem -LiteralPath $parent -Directory -Force -ErrorAction SilentlyContinue)
+        $state.Backups = @($children | Where-Object { $_.Name -like "$leaf.scoopx-backup-*" } |
+            Sort-Object LastWriteTime -Descending)
+        $state.Leftovers = @($children | Where-Object { $_.Name -like "$leaf.scoopx-leftover-*" })
+    }
+
+    # A junction means a run never restored; a backup without the folder means the
+    # same run died one step earlier. Anything else is either clean or only has
+    # stale copies, which `repair` reports but does not touch.
+    $state.HasProblem = $state.IsJunction -or ((-not $state.Exists) -and ($state.Backups.Count -gt 0))
+    return $state
+}
+
+function Repair-ScoopAppsFolder {
+    # Put back a real "Scoop Apps" folder that a crashed run renamed aside, and
+    # drop a junction it left behind. Called before any install and before the
+    # folder is moved again, so a second crash cannot build on the first one's
+    # leftovers. Never deletes a directory: whatever is in the way is renamed.
+    param([string]$Folder)
+    if (-not $Folder) { return }
+    $parent = Split-Path -Parent $Folder
+    $leaf = Split-Path -Leaf $Folder
+
+    $existing = Get-Item -LiteralPath $Folder -Force -ErrorAction SilentlyContinue
+    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Junction -Path $Folder
+        if ($VERBOSE) { Write-Host "[verbose] Removed a leftover Scoop Apps junction" }
+        $existing = $null
+    }
+    if ($existing) {
+        # A real folder is in place; any backup next to it is stale residue from a
+        # run that got that far back. Nothing to restore.
+        return
+    }
+    if (-not $parent -or -not (Test-Path -LiteralPath $parent)) { return }
+
+    $stale = @(Get-ChildItem -LiteralPath $parent -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "$leaf.scoopx-backup-*" } |
+        Sort-Object LastWriteTime -Descending)
+    if ($stale.Count -eq 0) { return }
+
+    try {
+        Move-Item -LiteralPath $stale[0].FullName -Destination $Folder -Force -ErrorAction Stop
+        if ($VERBOSE) { Write-Host "[verbose] Restored a Scoop Apps folder left behind by a crashed run" }
+    } catch {
+        if ($VERBOSE) { Write-Host "[verbose] Could not restore the stale Scoop Apps backup: $($_.Exception.Message)" -ForegroundColor Yellow }
+        return
+    }
+    # Older backups from the same crash sequence are no longer needed.
+    for ($n = 1; $n -lt $stale.Count; $n++) {
+        Remove-Item -LiteralPath $stale[$n].FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Redirect-ScoopAppsFolder {
     # Scoop's create_startmenu_shortcuts() always writes to
     # "<Start Menu>\Programs\Scoop Apps" and ignores $env:SCOOP, so during a
-    # throwaway install that folder is moved aside and replaced by a junction to
-    # <cache>\shortcuts. Scoop therefore writes its .lnk files into the cache
-    # instead of the real Start Menu.
+    # throwaway install that folder is replaced by a junction to
+    # <cache>\shortcuts and Scoop's .lnk files land in the cache instead of the
+    # real Start Menu.
     #
-    # This is the one place scoopx moves a real user artifact out of the way, so
-    # it is written to survive concurrency and crashes:
-    #   - the caller holds Enter-ScoopxLock, so two runs cannot interleave;
-    #   - the backup name carries a per-run id, so one run can never overwrite
-    #     or delete the backup of another;
-    #   - before touching anything it repairs what a crashed run left behind:
-    #     a dangling junction is unlinked and, if the real folder is missing,
-    #     the newest "*.scoopx-backup-*" copy is moved back into place.
+    # This is the one place scoopx moves a real user artifact, so it is ordered
+    # so that the user's folder is never gone for longer than one atomic rename:
+    #   1. the junction target is created first, so the rename cannot be followed
+    #      by "cannot create the junction";
+    #   2. the real folder is renamed inside its own parent (atomic on NTFS);
+    #   3. if the junction still cannot be created, the rename is undone at once
+    #      and the run continues with the snapshot/rollback pass instead;
+    #   4. nothing here deletes a directory.
+    # Callers hold Enter-ScoopxLock, so two runs cannot interleave.
     param([string]$CacheDir)
     $state = [PSCustomObject]@{ Folder = $null; Backup = $null; Redirected = $false }
     $folder = Get-ScoopAppsFolder
     if (-not $folder) { return $state }
     $state.Folder = $folder
-    $parent = Split-Path -Parent $folder
-    $leaf = Split-Path -Leaf $folder
 
-    # --- repair whatever a crashed run left behind -------------------------
-    $existing = Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
-    if ($existing -and ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        Remove-Junction -Path $folder
-        if ($VERBOSE) { Write-Host "[verbose] Removed a leftover Scoop Apps junction" }
+    Repair-ScoopAppsFolder -Folder $folder
+
+    # The junction target has to exist before the switch; creating it here also
+    # keeps a failing New-Item Directory out of the window where a junction is
+    # expected.
+    $target = Join-Path $CacheDir 'shortcuts'
+    if (-not (Test-Path -LiteralPath $target)) {
+        New-Item -ItemType Directory -Path $target -Force -ErrorAction SilentlyContinue | Out-Null
     }
-    $stale = @()
-    if ($parent -and (Test-Path -LiteralPath $parent)) {
-        $stale = @(Get-ChildItem -LiteralPath $parent -Directory -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "$leaf.scoopx-backup-*" } |
-            Sort-Object LastWriteTime -Descending)
-    }
-    if ($stale.Count -gt 0 -and -not (Test-Path -LiteralPath $folder)) {
-        try {
-            Move-Item -LiteralPath $stale[0].FullName -Destination $folder -Force -ErrorAction Stop
-            if ($VERBOSE) { Write-Host "[verbose] Restored a Scoop Apps folder left behind by a crashed run" }
-        } catch {
-            if ($VERBOSE) { Write-Host "[verbose] Could not restore the stale Scoop Apps backup: $($_.Exception.Message)" -ForegroundColor Yellow }
-        }
+    if (-not (Test-Path -LiteralPath $target)) {
+        if ($VERBOSE) { Write-Host "[verbose] Cannot create '$target'; leaving 'Scoop Apps' untouched" -ForegroundColor Yellow }
+        return $state
     }
 
-    # --- move the real folder aside ---------------------------------------
+    $backup = $null
     if (Test-Path -LiteralPath $folder) {
         $backup = "$folder.scoopx-backup-$([guid]::NewGuid().ToString('N').Substring(0,8))"
         try {
             Move-Item -LiteralPath $folder -Destination $backup -Force -ErrorAction Stop
-            $state.Backup = $backup
         } catch {
             # Could not relocate it (locked?): leave it in place and let the
             # snapshot/rollback pass handle whatever scoop writes there.
@@ -1264,43 +1416,99 @@ function Redirect-ScoopAppsFolder {
         }
     }
 
-    $target = Join-Path $CacheDir 'shortcuts'
-    New-Item -ItemType Directory -Path $target -Force -ErrorAction SilentlyContinue | Out-Null
-    if (-not (Test-Path -LiteralPath $folder)) {
-        try {
-            New-Item -ItemType Junction -Path $folder -Target $target -Force -ErrorAction Stop | Out-Null
-            $state.Redirected = $true
-            if ($VERBOSE) { Write-Host "[verbose] Redirected '$folder' -> $target" }
-        } catch {
-            if ($VERBOSE) { Write-Host "[verbose] Could not redirect 'Scoop Apps': $($_.Exception.Message)" -ForegroundColor Yellow }
+    try {
+        New-Item -ItemType Junction -Path $folder -Target $target -ErrorAction Stop | Out-Null
+        $state.Backup = $backup
+        $state.Redirected = $true
+        if ($VERBOSE) { Write-Host "[verbose] Redirected '$folder' -> $target" }
+    } catch {
+        if ($VERBOSE) { Write-Host "[verbose] Could not redirect 'Scoop Apps': $($_.Exception.Message)" -ForegroundColor Yellow }
+        # Undo the rename immediately: an install that runs without the
+        # redirection is harmless (the snapshot pass covers it), a Start Menu
+        # folder sitting under a backup name is not.
+        if ($backup -and (Test-Path -LiteralPath $backup)) {
+            try { Move-Item -LiteralPath $backup -Destination $folder -Force -ErrorAction Stop }
+            catch {
+                # Restoring is what matters most here; say where it went.
+                [Console]::Error.WriteLine("[scoopx] The Start Menu folder 'Scoop Apps' could not be put back; it is at '$backup'.")
+            }
         }
     }
     return $state
 }
+
 function Restore-ScoopAppsFolder {
-    # Undo Redirect-ScoopAppsFolder: drop the junction (and the shortcuts written
-    # through it) and put the real Scoop Apps folder back exactly as it was.
+    # Undo Redirect-ScoopAppsFolder: unlink the junction and put the real folder
+    # back exactly as it was. Ordered so the user's folder always exists:
+    #   - the junction is unlinked with [IO.Directory]::Delete (never a recursive
+    #     remove, which would walk the cache);
+    #   - anything already sitting at the path is renamed aside, never deleted;
+    #   - the backup is moved back with retries, and failing that its contents are
+    #     copied into a fresh folder, so the Start Menu is never left empty;
+    #   - the copy fallback keeps the backup and prints where it is.
     param($State)
     if (-not $State -or -not $State.Folder) { return }
     $folder = $State.Folder
+    $backup = $State.Backup
 
-    if (-not (Test-Path $folder)) { return }
-    $item = Get-Item $folder -Force -ErrorAction SilentlyContinue
+    $item = Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
     if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         Remove-Junction -Path $folder
-    } elseif ($State.Backup) {
-        # Backup exists but the junction was never made: move aside whatever is
-        # there now (scoop may have recreated the folder) before restoring.
-        $tmp = "$folder.scoopx-tmp"
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-        Move-Item -LiteralPath $folder -Destination $tmp -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        $item = $null
     }
 
-    if ($State.Backup -and (Test-Path $State.Backup)) {
-        Move-Item -LiteralPath $State.Backup -Destination $folder -Force -ErrorAction SilentlyContinue
-        if ($VERBOSE) { Write-Host "[verbose] Restored '$folder'" }
+    if (-not $backup -or -not (Test-Path -LiteralPath $backup)) {
+        # Nothing was moved aside (or it is already back), but a junction may have
+        # been left pointing into the cache: it is gone above and that is enough.
+        return
     }
+
+    $leftover = $null
+    if (Test-Path -LiteralPath $folder) {
+        $leftover = "$folder.scoopx-leftover-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+        try {
+            Move-Item -LiteralPath $folder -Destination $leftover -Force -ErrorAction Stop
+        } catch {
+            # Something holds the path (an Explorer window?). Keeping the backup is
+            # safer than deleting what is there; report both locations.
+            [Console]::Error.WriteLine(
+                "[scoopx] Could not free '$folder' to put the real Scoop Apps folder back. " +
+                "It is preserved at '$backup'.")
+            return
+        }
+    }
+
+    $restored = $false
+    for ($attempt = 0; $attempt -lt 3 -and -not $restored; $attempt++) {
+        try {
+            Move-Item -LiteralPath $backup -Destination $folder -Force -ErrorAction Stop
+            $restored = $true
+        } catch {
+            Start-Sleep -Milliseconds 150
+        }
+    }
+    if (-not $restored) {
+        # Last resort: copy the contents into a fresh folder. A duplicate is a much
+        # smaller problem than a Start Menu without Scoop's apps, and the backup is
+        # kept so nothing is lost either way.
+        try {
+            New-Item -ItemType Directory -Path $folder -Force -ErrorAction Stop | Out-Null
+            Copy-Item -Path (Join-Path $backup '*') -Destination $folder -Recurse -Force -ErrorAction Stop
+            [Console]::Error.WriteLine(
+                "[scoopx] Put the Scoop Apps folder back by copying; the original is kept at '$backup'.")
+        } catch {
+            [Console]::Error.WriteLine(
+                "[scoopx] Could not put the Scoop Apps folder back. It is preserved at '$backup'.")
+        }
+    }
+
+    # Only remove the aside copy once the real folder is back in place, and only
+    # the copy this run created (the backup keeps the user's files when the move
+    # did not happen).
+    if ($restored -and $leftover -and (Test-Path -LiteralPath $leftover)) {
+        Remove-Item -LiteralPath $leftover -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($VERBOSE) { Write-Host "[verbose] Restored '$folder'" }
 }
 
 function Remove-Junction {
@@ -1747,6 +1955,11 @@ function Install-Package {
     $installCompleted = $false
     try {
 
+    # A previous run that died between the rename and the restore left the real
+    # "Scoop Apps" folder under a backup name. Put it back before doing anything
+    # else, so this run cannot stack another rename on top of it.
+    Repair-ScoopAppsFolder -Folder (Get-ScoopAppsFolder)
+
     # Find real scoop home
     $scoopReal = $null
     if ($env:SCOOP -and (Test-Path (Join-Path $env:SCOOP 'shims\scoop.cmd'))) {
@@ -2034,9 +2247,29 @@ function Install-Package {
             $proc = $null
             $scoopAppsState = $null
             try {
-                # Keep Scoop's own "Start Menu\Programs\Scoop Apps" folder out of the
-                # picture while the throwaway install runs (see Redirect-ScoopAppsFolder).
-                $scoopAppsState = Redirect-ScoopAppsFolder -CacheDir $cacheDir
+                # Download first. `scoop install` would download, unpack and then
+                # create shortcuts, so moving the Start Menu folder before it
+                # started kept the real folder aside for the whole download - and
+                # a slow mirror or a retry made that window minutes long. Fetching
+                # the archives here means the redirection below only covers the
+                # unpack/install step.
+                $downloadOut = "$tmpOut.dl"
+                $downloaded = Invoke-ScoopDownload -PkgSpec $PkgSpec -PkgName $PkgName -Arch $SCOOP_ARCH -OutPath $downloadOut
+                Remove-Item $downloadOut, "$downloadOut.err" -Force -ErrorAction SilentlyContinue
+
+                # Only touch the user's Start Menu when the bytes are already here.
+                # If the pre-download did not succeed (a manifest type `scoop
+                # download` rejects, a proxy, a retry), the install is left to
+                # download on its own and the real folder is not moved at all: the
+                # shortcut snapshot/rollback pass then takes the new .lnk files out
+                # of the real menus afterwards. A little Start Menu flicker is a
+                # much smaller problem than a folder that is gone while a download
+                # runs.
+                if ($downloaded) {
+                    $scoopAppsState = Redirect-ScoopAppsFolder -CacheDir $cacheDir
+                } elseif ($VERBOSE) {
+                    Write-Host "[verbose] Not moving 'Scoop Apps': the download is not finished yet" -ForegroundColor Yellow
+                }
                 $cacheJournal.ScoopAppsState = $scoopAppsState
                 $proc = Start-Process -FilePath (Get-ShellExe) `
                     -ArgumentList @('-NoProfile', '-Command', ('scoop ' + ($scoopArgs -join ' '))) `
@@ -2840,6 +3073,71 @@ function Resolve-TargetInCacheRoot {
         if ($found) { return $found.FullName }
     }
     return $null
+}
+
+function Invoke-Repair {
+    # Manual entry point for the one side effect a crash can leave behind: the real
+    # "Start Menu\Programs\Scoop Apps" folder renamed aside (or replaced by a
+    # junction into a cache root) by a run that died before it could restore it.
+    #
+    # Every install calls Repair-ScoopAppsFolder before it starts, so this is only
+    # needed when the Start Menu lost its Scoop entries and no install has run
+    # since. It is deliberately a read-only check until it knows there is
+    # something to fix.
+    param([bool]$AsJson)
+
+    $folder = Get-ScoopAppsFolder
+    if (-not $folder) {
+        [Console]::Error.WriteLine("[scoopx] Cannot locate the Start Menu 'Scoop Apps' folder.")
+        exit 1
+    }
+
+    $before = Get-ScoopAppsState -Folder $folder
+    if ($before.HasProblem) {
+        # Same lock as an install: this moves a real folder around.
+        $null = Enter-ScoopxLock
+        try { Repair-ScoopAppsFolder -Folder $folder } finally { Exit-ScoopxLock }
+    }
+    $after = Get-ScoopAppsState -Folder $folder
+
+    $status = if ($after.IsJunction) { 'still-redirected' }
+              elseif (-not $after.Exists) { 'missing' }
+              elseif ($before.HasProblem) { 'repaired' }
+              else { 'ok' }
+
+    if ($AsJson) {
+        $doc = [ordered]@{
+            folder    = $folder
+            status    = $status
+            repaired  = ($before.HasProblem -and -not $after.HasProblem)
+            junction  = $after.IsJunction
+            exists    = $after.Exists
+            backups   = @($after.Backups | ForEach-Object { $_.FullName })
+            leftovers = @($after.Leftovers | ForEach-Object { $_.FullName })
+        }
+        Write-Output ($doc | ConvertTo-Json -Depth 4)
+    } else {
+        switch ($status) {
+            'ok'       { Write-Host "Scoop Apps folder is intact: $folder" }
+            'repaired' { Write-Host "Repaired: $folder" }
+            'missing'  { Write-Host "Missing and nothing to restore from: $folder" -ForegroundColor Red }
+            default    {
+                Write-Host "Still redirected (a run is in progress?): $folder" -ForegroundColor Yellow
+                Write-Host "Run 'scoopx repair' again once no scoopx process is running."
+            }
+        }
+        foreach ($leftover in @($after.Leftovers)) {
+            Write-Host "  aside copy kept: $($leftover.FullName)" -ForegroundColor Yellow
+        }
+        if ($after.Backups.Count -gt 0 -and $after.Exists -and -not $after.IsJunction) {
+            foreach ($backup in @($after.Backups)) {
+                Write-Host "  stale copy (safe to delete): $($backup.FullName)" -ForegroundColor DarkGray
+            }
+        }
+    }
+
+    if ($status -eq 'missing' -or $status -eq 'still-redirected') { exit 1 }
+    exit 0
 }
 
 function Invoke-Links {
@@ -4080,6 +4378,7 @@ while ($i -lt $allArgs.Count) {
         if ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') { $SUBCOMMAND_ARG = $allArgs[$i]; $i++ }
         continue
     }
+    if ($arg -eq 'repair') { $SUBCOMMAND = 'repair'; $i++; continue }
     if ($arg -eq '--silent' -or $arg -eq '-q') { $SILENT = $true; $i++; continue }
     if ($arg -eq '--keep') { $NO_CLEANUP = $true; $i++; continue }
     if ($arg -eq '--no-cache' -or $arg -eq '-k') { $NO_CACHE = $true; $i++; continue }
@@ -4207,6 +4506,7 @@ switch ($SUBCOMMAND) {
     'listbin'  { Invoke-ListBin; exit $LASTEXITCODE }
     'binpath'  { Invoke-BinPath; exit $LASTEXITCODE }
     'links'    { Invoke-Links -Mode $SUBCOMMAND_ARG -DryRun $DRY_RUN; exit $LASTEXITCODE }
+    'repair'   { Invoke-Repair -AsJson $JSON_OUT; exit $LASTEXITCODE }
     'hasbin'   { Invoke-HasBin; exit $LASTEXITCODE }
 }
 

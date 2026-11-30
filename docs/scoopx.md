@@ -148,6 +148,19 @@ back and the junction (and anything written through it) removed. This produces
 no flicker in the real Start Menu, because the real folder never contains the
 temporary shortcuts.
 
+Moving a real folder is the one risky step in the whole script, so it is
+ordered and bounded to make the risk as small as possible:
+
+| Guard | Why |
+|---|---|
+| `scoop download` runs **before** the folder is touched | `scoop install` downloads, unpacks, *then* creates shortcuts. Redirecting first kept the real folder aside for the whole download - minutes on a slow mirror. With the archives already on disk, the redirection only covers the unpack/install step. |
+| no pre-download, no redirection | If `scoop download` reports an error (unsupported manifest type, proxy, retry), the real folder is left exactly where it is and Layer 2 cleans up the shortcuts afterwards. Start Menu flicker is the lesser evil compared with a folder that is gone while a download runs. |
+| junction target created first | The rename cannot end in "cannot create the junction": `<cache>\shortcuts` exists before the real folder is moved. |
+| rename, never delete | The real folder is renamed inside its own parent (atomic on NTFS), so it is unreachable for microseconds, not for the install. Nothing in this path deletes a directory. |
+| failing junction is undone immediately | If the junction still cannot be created, the rename is reversed on the spot and the install continues without redirection (Layer 2 covers it). |
+| `restore` renames instead of deleting | Whatever occupies the path is renamed to `.scoopx-leftover-<id>`; if the backup cannot be moved back it is retried, then **copied** into place, and the backup is kept and reported. A Start Menu without Scoop's apps is never an acceptable end state. |
+| leftover repair on every install | Before an install starts - and before the folder is moved again - scoopx puts back a folder a crashed run renamed aside, and unlinks a junction it left behind. `scoopx repair` does the same on demand. |
+
 **Layer 2 — snapshot and roll back everything else.** Installers and manifest
 hooks can still write anywhere, so scoopx records the shell state before the
 install and compares afterwards:
@@ -317,6 +330,7 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `scoopx shortcut <pkg> [sc[.lnk]]` | List the manifest's shortcuts and run the chosen one, or run the named one directly. |
 | `scoopx binpath <pkg> [bin] [--json]` | Print the absolute path of a bin (installs into the cache, executes nothing). |
 | `scoopx links [check\|fix] [--dry-run] [--json] [--system]` | Audit the `.lnk` files scoopx owns; `fix` rewrites dead/drifting targets and moves stray links out of the real menus. |
+| `scoopx repair [--json]` | Put back the real `Start Menu\Programs\Scoop Apps` folder when a run was killed while it was redirected. Installs do this automatically; this is the manual entry point. |
 | `scoopx listbin <pkg> [--json]` | Print `bin` entries from the manifest (no install); the cached manifest is preferred. |
 | `scoopx hasbin [--from <pkg>] [bin]` | Test whether a binary/package exists; exit code only. |
 | `scoopx cache [list] [filter] [--json] [--no-size]` | List cached applications and disk usage (the default view). |
