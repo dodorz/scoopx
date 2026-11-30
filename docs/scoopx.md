@@ -91,9 +91,23 @@ the script can still resolve its own location.
 - `scoopx <bin>` first checks `PATH`. If found, the system binary runs and scoopx
   exits immediately (this is what makes `scoopx git status` cheap).
 - Otherwise `<bin>` is treated as a package name. After installation scoopx
-  resolves it with `Resolve-BinEntry`: the manifest `bin` entries (label, path,
-  file name with or without `.exe`), then the generated shims, then a file-name
-  search under `current\`.
+  resolves it with `Resolve-BinEntry`: the manifest `bin` entries, then the
+  generated shims, then a single file with that leaf under `current\`.
+
+  Bin names are compared through one normaliser (`Get-BinNameInfo`) so that the
+  manifest path, the flat shim name and a pasted absolute path are equivalent.
+  Both separators work, `[IO.Path]` is never used to split a manifest string
+  (outside Windows it does not treat `\` as a separator at all), and matching
+  is ordered so ambiguous names are rejected instead of guessed:
+
+  | Given | Matches |
+  |---|---|
+  | `bin\XXX.exe`, `bin/XXX.exe`, `.\bin\XXX.exe`, `current\bin\XXX.exe` | the manifest path |
+  | `C:\...\apps\<pkg>\current\bin\XXX.exe` (from `binpath`) | the manifest path |
+  | `XXX` (the shim name Scoop derives: `strip_ext(fname $target)`) | that bin, or `shims\XXX.exe` |
+  | `XXX.exe` | the bin whose leaf is `XXX.exe` |
+  | `XXX` when two bins share the stem (`bin\a\XXX.exe`, `bin\b\XXX.exe`) | nothing — the name is ambiguous |
+
 - If no bin matches, the name is matched against the manifest `shortcuts` (exact
   label, exact exe, optional `.lnk`); a loose substring match is accepted as a
   last resort before the picker.

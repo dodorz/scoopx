@@ -25,7 +25,7 @@ exit /b %errorlevel%
 $ErrorActionPreference = 'Stop'
 $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 $SCOOPX_DATA = Join-Path $env:LOCALAPPDATA 'scoopx'
-$VERSION = '1.5.0'
+$VERSION = '1.6.0'
 
 # ============================================================================
 # Helper functions (defined first)
@@ -92,8 +92,14 @@ function Show-Help {
                 Write-Host ""
                 Write-Host "  `$scoopxBin = scoopx binpath 7zip 7zfm"
                 Write-Host ""
-                Write-Host "Matching: the manifest bin label, its exe path, or the file name with"
-                Write-Host "or without '.exe'. Omit <bin> when the package ships exactly one."
+                Write-Host "Matching, in order of preference:"
+                Write-Host "  1. the manifest path    bin\XXX.exe  (also bin/XXX.exe, .\bin\XXX.exe,"
+                Write-Host "                          current\bin\XXX.exe, or a pasted absolute path)"
+                Write-Host "  2. the shim name        XXX          (stem of the target: bin\XXX.exe -> XXX)"
+                Write-Host "  3. the file name        XXX.exe"
+                Write-Host "A name that matches two bins ambiguously is rejected instead of guessed,"
+                Write-Host "so 'bin\a\XXX.exe' and 'bin\b\XXX.exe' stay distinguishable."
+                Write-Host "Omit <bin> when the package ships exactly one."
                 Write-Host ""
                 Write-Host "Options:"
                 Write-Host "  --json      Print package/bin/path/args/cached as JSON"
@@ -202,6 +208,10 @@ function Show-Help {
     Write-Host "  <url>                        Manifest URL"
     Write-Host "  <path\to\app.json>           Local manifest"
     Write-Host ""
+    Write-Host "Bins (--from, binpath, hasbin) may be named as they appear in the manifest:"
+    Write-Host "  bin\XXX.exe   bin/XXX.exe   .\bin\XXX.exe   current\bin\XXX.exe"
+    Write-Host "or by the flat shim name scoop derives from it:   XXX   or   XXX.exe"
+    Write-Host ""
     Write-Host "Shortcuts (--from):"
     Write-Host "  <name> matches a manifest shortcut label ('7-Zip File Manager'),"
     Write-Host "  its exe ('7zFM' or '7zFM.exe'), or a substring of either. A trailing"
@@ -281,6 +291,61 @@ function Detect-Arch {
     if ([Environment]::Is64BitOperatingSystem) { return '64bit' } else { return '32bit' }
 }
 
+function Get-PathLeafParts {
+    # Manifest strings and user input may use either separator ('bin\XXX.exe'
+    # or 'bin/XXX.exe'), and outside Windows [IO.Path] does not treat '\' as a
+    # directory separator at all. Derive the leaf and stem by hand so both
+    # forms behave the same everywhere.
+    param([string]$Path)
+    if (-not $Path) { return [PSCustomObject]@{ Leaf = $null; Stem = $null } }
+    $p = $Path.Trim().Trim('"') -replace '/', '\'
+    $leaf = ($p -split '\\')[-1]
+    $dot = $leaf.LastIndexOf('.')
+    $stem = if ($dot -gt 0) { $leaf.Substring(0, $dot) } else { $leaf }
+    return [PSCustomObject]@{ Leaf = $leaf; Stem = $stem }
+}
+
+function Get-BinNameInfo {
+    # Normalise how a bin is named so that a manifest path, the flat shim name
+    # and a pasted absolute path all compare equal:
+    #   bin\XXX.exe   bin/XXX.exe   .\bin\XXX.exe   current\bin\XXX.exe
+    #   XXX.exe       XXX          C:\...\apps\pkg\current\bin\XXX.exe
+    param([string]$Name)
+    $n = $Name
+    if (-not $n) { return $null }
+    $n = $n.Trim().Trim('"')
+    $n = $n -replace '/', '\'
+    $n = $n -replace '\\+', '\'
+    # A path pasted from 'scoopx binpath' points inside a cache root: keep only
+    # the package-relative tail (everything after ...\current\).
+    $m = [regex]::Match($n, '^(?i).*\\apps\\([^\\]+)\\current\\(.+)$')
+    if ($m.Success) { $n = $m.Groups[2].Value }
+    $n = $n -replace '^(?i)current\\', ''
+    while ($n.StartsWith('.\')) { $n = $n.Substring(2) }
+    $n = $n -replace '(^|\\)\\.(\\|$)', '$1'
+    $n = $n.TrimStart('\')
+    $n = $n.TrimEnd('\')
+    $parts = Get-PathLeafParts -Path $n
+    return [PSCustomObject]@{
+        Full = $n
+        Leaf = $parts.Leaf
+        Stem = $parts.Stem
+        HasDir = $n.Contains('\')
+    }
+}
+
+function Get-BinShimNames {
+    # Scoop names its shims after the *stem* of the manifest target
+    # (lib/install.ps1: shim_def -> strip_ext(fname $target)), so 'bin\XXX.exe'
+    # and 'bin\XXX.cmd' both produce a flat 'XXX' shim. Callers append the
+    # shim extensions themselves.
+    param([string]$BinName)
+    $info = Get-BinNameInfo -Name $BinName
+    if (-not $info -or -not $info.Stem) { return @() }
+    if ($info.Stem.Contains('\')) { return @() }
+    return @($info.Stem)
+}
+
 function Get-ManifestBins {
     # Parse the manifest's bin entries the same way scoop does (scoop's shim_def):
     # each entry is a path string, or an array of [target, shim_name, args].
@@ -297,7 +362,7 @@ function Get-ManifestBins {
             if ($b.Length -ge 3 -and $b[2]) { $binArgs = @($b[2]) }
         }
         if (-not $target) { continue }
-        $label = if ($shimName) { $shimName } else { [IO.Path]::GetFileNameWithoutExtension($target) }
+        $label = if ($shimName) { $shimName } else { (Get-PathLeafParts -Path $target).Stem }
         $bins += [PSCustomObject]@{ Exe = $target; Label = $label; Args = $binArgs }
     }
     return $bins
@@ -323,9 +388,17 @@ function Get-PackageBinaryCandidates {
         [string]$Label
     )
     $candidates = @()
-    if ($ExePath) { $candidates += Join-Path $AppDir "current\$ExePath" }
-    if ($Label) {
-        foreach ($ext in @('.cmd', '.exe', '.ps1')) { $candidates += Join-Path $CacheDir "shims\$Label$ext" }
+    if ($ExePath) { $candidates += Join-Path (Join-Path $AppDir 'current') $ExePath }
+    $shimNames = @()
+    if ($Label) { $shimNames += $Label }
+    if ($ExePath) { $shimNames += Get-BinShimNames -BinName $ExePath }
+    $shimNames = @($shimNames | Where-Object { $_ } | Select-Object -Unique)
+    foreach ($name in $shimNames) {
+        $stem = (Get-BinNameInfo -Name $name).Stem
+        if (-not $stem) { continue }
+        foreach ($ext in @('.exe', '.cmd', '.ps1')) {
+            $candidates += Join-Path (Join-Path $CacheDir 'shims') "$stem$ext"
+        }
     }
     return $candidates
 }
@@ -344,7 +417,7 @@ function Resolve-PackageBinary {
         Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($hit) { return $hit }
 
-    $leaf = if ($ExePath) { [IO.Path]::GetFileName($ExePath) } else { $Label }
+    $leaf = if ($ExePath) { (Get-PathLeafParts -Path $ExePath).Leaf } else { $Label }
     $currentDir = Join-Path $AppDir 'current'
     if ($leaf -and (Test-Path $currentDir)) {
         $found = Get-ChildItem $currentDir -Recurse -File -Filter $leaf -ErrorAction SilentlyContinue |
@@ -387,6 +460,8 @@ function Get-PackageManifest {
 
 function Get-PackageItems {
     # Runnable entries of a package: manifest bin definitions plus shortcuts.
+    # AppDir may be empty (manifest-only callers such as hasbin): entries then
+    # carry no Path, which is only used when running the entry.
     param(
         $Manifest,
         [string]$AppDir
@@ -401,11 +476,12 @@ function Get-PackageItems {
     if ($Manifest.shortcuts) {
         foreach ($sc in $Manifest.shortcuts) {
             $exe = $sc[0]; $label = $sc[1]
+            $entryPath = if ($AppDir) { Join-Path (Join-Path $AppDir 'current') $exe } else { $null }
             $items += [PSCustomObject]@{
                 Type = 'shortcut'; Label = $label
-                Exe  = [IO.Path]::GetFileName($exe)
+                Exe  = (Get-PathLeafParts -Path $exe).Leaf
                 Args = @()
-                Path = Join-Path $AppDir "current\$exe"
+                Path = $entryPath
             }
         }
     }
@@ -434,11 +510,13 @@ function Find-ShortcutItem {
 
     # Exact label (shortcuts can be nested: '7-Zip\7-Zip File Manager'), then
     # exact exe name with or without extension, then a substring match.
+    $wantParts = Get-PathLeafParts -Path $want
     $exact = @($shortcuts | Where-Object {
         $_.Label -ieq $want -or
-        ($_.Label -and ([IO.Path]::GetFileName($_.Label) -ieq $want)) -or
+        (Get-PathLeafParts -Path $_.Label).Leaf -ieq $want -or
         $_.Exe -ieq $want -or
-        [IO.Path]::GetFileNameWithoutExtension($_.Exe) -ieq $want
+        (Get-PathLeafParts -Path $_.Exe).Stem -ieq $want -or
+        (Get-PathLeafParts -Path $_.Exe).Stem -ieq $wantParts.Stem
     })
     if ($exact.Count -eq 1) { return $exact[0] }
     if ($exact.Count -gt 1) { return $null }
@@ -446,7 +524,7 @@ function Find-ShortcutItem {
 
     $fuzzy = @($shortcuts | Where-Object {
         ($_.Label -and $_.Label -like "*$want*") -or
-        ($_.Exe -and [IO.Path]::GetFileNameWithoutExtension($_.Exe) -like "*$want*")
+        ($_.Exe -and (Get-PathLeafParts -Path $_.Exe).Stem -like "*$want*")
     })
     if ($fuzzy.Count -ge 1) { return $fuzzy[0] }
     return $null
@@ -464,27 +542,48 @@ function Select-SoleEntry {
 }
 
 function Find-ManifestBin {
-    # Match a manifest bin entry by shim label, exe path, file name or file stem
-    # (an optional '.exe' on the requested name is ignored). Returns $null when
-    # the package ships no such bin.
+    # Match a manifest bin entry however the user named it: the manifest path
+    # ('bin\XXX.exe', also written 'bin/XXX.exe', '.\bin\XXX.exe' or
+    # 'current\bin\XXX.exe'), the flat shim name ('XXX'), or the leaf
+    # ('XXX.exe'). Matching is tried from most to least specific so that two
+    # entries sharing a file stem stay unambiguous — the strict forms win and
+    # an ambiguous loose match returns $null.
     param(
         $Manifest,
         [string]$BinName
     )
     if (-not $Manifest -or -not $BinName) { return $null }
-    $stem = $BinName
-    if ($stem.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) {
-        $stem = $stem.Substring(0, $stem.Length - 4)
+    $bins = @(Get-ManifestBins -Manifest $Manifest)
+    if ($bins.Count -eq 0) { return $null }
+    $want = Get-BinNameInfo -Name $BinName
+    if (-not $want) { return $null }
+
+    # 1. exact: manifest path, shim label, leaf ('bin\XXX.exe', 'XXX', 'XXX.exe')
+    $hit = @($bins | Where-Object {
+        $c = Get-BinNameInfo -Name $_.Exe
+        ($c.Full -ieq $want.Full) -or
+        ($_.Label -ieq $want.Leaf) -or
+        ($_.Label -ieq $want.Stem) -or
+        ($c.Leaf -ieq $want.Leaf)
+    })
+    if ($hit.Count -eq 1) { return $hit[0] }
+    if ($hit.Count -gt 1) { return $null }
+
+    # 2. the user's path is a suffix of the manifest path ('XXX.exe' given,
+    #    manifest says 'bin\XXX.exe'; or 'Lib\idle.bat' vs 'Lib\idlelib\...')
+    if ($want.HasDir -or $want.Leaf) {
+        $hit = @($bins | Where-Object {
+            $c = Get-BinNameInfo -Name $_.Exe
+            $tail = if ($want.HasDir) { $want.Full } else { $want.Leaf }
+            $c.Full.EndsWith('\' + $tail, [StringComparison]::OrdinalIgnoreCase)
+        })
+        if ($hit.Count -eq 1) { return $hit[0] }
+        if ($hit.Count -gt 1) { return $null }
     }
-    foreach ($binDef in (Get-ManifestBins -Manifest $Manifest)) {
-        $bName = $binDef.Exe
-        $bLabel = $binDef.Label
-        $bFile = [IO.Path]::GetFileNameWithoutExtension($bName)
-        if ($bLabel -ieq $BinName -or $bName -ieq $BinName -or $bFile -ieq $BinName -or
-            $bLabel -ieq $stem -or $bName -ieq "$stem.exe" -or $bFile -ieq $stem) {
-            return $binDef
-        }
-    }
+
+    # 3. loose: same file stem ('XXX' vs 'bin\XXX.exe'). Only unambiguous.
+    $hit = @($bins | Where-Object { (Get-BinNameInfo -Name $_.Exe).Stem -ieq $want.Stem })
+    if ($hit.Count -eq 1) { return $hit[0] }
     return $null
 }
 
@@ -509,18 +608,32 @@ function Resolve-BinEntry {
         }
     }
 
-    foreach ($ext in @('.cmd', '.exe', '.ps1')) {
-        $p = Join-Path $CacheDir "shims\$BinName$ext"
-        if (Test-Path $p) {
-            return [PSCustomObject]@{ Path = $p; Args = @(); Label = $BinName; Kind = 'shim' }
+    # A path (rather than a flat name) may name a file directly: 'bin\XXX.exe'
+    # or a stub that scoop did not create a shim for (e.g. 'Lib\idlelib\idle.bat').
+    $direct = Get-BinNameInfo -Name $BinName
+    if ($direct -and $direct.HasDir) {
+        $file = Join-Path (Join-Path $appDir 'current') $direct.Full
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            return [PSCustomObject]@{ Path = $file; Args = @(); Label = $direct.Stem; Kind = 'file' }
         }
     }
 
-    foreach ($dir in (@($null) + (Get-ChildItem (Join-Path $CacheDir 'apps') -Directory -ErrorAction SilentlyContinue))) {
-        $current = if ($dir) { Join-Path $dir.FullName 'current' } else { Join-Path $appDir 'current' }
-        $exe = Join-Path $current "$BinName.exe"
-        if (Test-Path $exe) {
-            return [PSCustomObject]@{ Path = $exe; Args = @(); Label = $BinName; Kind = 'file' }
+    foreach ($name in (Get-BinShimNames -BinName $BinName)) {
+        foreach ($ext in @('.exe', '.cmd', '.ps1')) {
+            $p = Join-Path (Join-Path $CacheDir 'shims') "$name$ext"
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+                return [PSCustomObject]@{ Path = $p; Args = @(); Label = $name; Kind = 'shim' }
+            }
+        }
+    }
+
+    # Last resort: a single file with that leaf anywhere under apps\<pkg>\current.
+    # Only used when exactly one matches, so an ambiguous name never silently
+    # resolves to a random architecture/build directory.
+    if ($direct -and $direct.Leaf) {
+        $found = @(Get-ChildItem (Join-Path (Join-Path $CacheDir 'apps') $PkgName) -Recurse -File -Filter $direct.Leaf -ErrorAction SilentlyContinue)
+        if ($found.Count -eq 1) {
+            return [PSCustomObject]@{ Path = $found[0].FullName; Args = @(); Label = $direct.Stem; Kind = 'file' }
         }
     }
     return $null
@@ -558,7 +671,6 @@ function Invoke-PackageItem {
             & $src
         }
     }
-    return $LASTEXITCODE
 }
 
 function Get-UserEnvSnapshot {
@@ -1171,9 +1283,16 @@ function Install-Package {
                 $shimDir = Join-Path $cacheDir 'shims'
                 if ($m -and $m.bin) {
                     foreach ($binDef in (Get-ManifestBins -Manifest $m)) {
-                        $src = Join-Path $destPkgDir "current\$($binDef.Exe)"
-                        if (-not (Test-Path $src)) { $src = Join-Path $destPkgDir "current\$($binDef.Label).exe" }
-                        if (-not (Test-Path $src)) { $src = Join-Path $destPkgDir "current\$($binDef.Label).cmd" }
+                        $src = Join-Path (Join-Path $destPkgDir 'current') $binDef.Exe
+                        if (-not (Test-Path -LiteralPath $src)) {
+                            $stem = (Get-PathLeafParts -Path $binDef.Exe).Stem
+                            foreach ($c in @(
+                                (Join-Path (Join-Path $destPkgDir 'current') "$stem.exe"),
+                                (Join-Path (Join-Path $destPkgDir 'current') "$stem.cmd")
+                            )) {
+                                if (Test-Path -LiteralPath $c) { $src = $c; break }
+                            }
+                        }
                         if (Test-Path $src) {
                             if (-not (Test-Path $shimDir)) { New-Item -ItemType Directory -Path $shimDir -Force -ErrorAction SilentlyContinue | Out-Null }
                             $shimContent = "@echo off", "`"$src`" %*"
@@ -1317,8 +1436,8 @@ function Invoke-Default {
     $scItem = Find-ShortcutItem -Items $items -Shortcut $binToRun -ExactOnly
     if ($scItem) {
         if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($scItem.Label)...                                                   " }
-        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
-        exit $rc
+        Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
+        exit $LASTEXITCODE
     }
 
     # When the package exposes exactly one runnable entry (e.g. 'aria2' ships
@@ -1328,8 +1447,8 @@ function Invoke-Default {
     if ($sole) {
         if ($VERBOSE) { Write-Host "[verbose] Only one runnable entry ('$($sole.Label)'), running it directly" -ForegroundColor Yellow }
         if (-not $SILENT) { Write-Host "`r[scoopx] Running $($sole.Label)...                                                   " }
-        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
-        exit $rc
+        Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
+        exit $LASTEXITCODE
     }
 
     # Still nothing exact: accept a loose shortcut match (substring of the
@@ -1337,8 +1456,8 @@ function Invoke-Default {
     $scItem = Find-ShortcutItem -Items $items -Shortcut $binToRun
     if ($scItem) {
         if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($scItem.Label)...                                                   " }
-        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
-        exit $rc
+        Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
+        exit $LASTEXITCODE
     }
 
     # Binary not found: show list for selection
@@ -1365,8 +1484,8 @@ function Invoke-InstallList {
     $sole = Select-SoleEntry -Items $items
     if ($sole) {
         if (-not $SILENT) { Write-Host "`r[scoopx] Running $($sole.Label)...                                                   " }
-        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
-        exit $rc
+        Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
+        exit $LASTEXITCODE
     }
 
     Write-Host ""
@@ -1388,8 +1507,8 @@ function Invoke-InstallList {
     }
     if (-not $selected) { Write-Host "Invalid selection."; exit 1 }
 
-    $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected -ExtraArgs $BIN_ARGS
-    exit $rc
+    Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected -ExtraArgs $BIN_ARGS
+    exit $LASTEXITCODE
 }
 
 function Invoke-InstallRun {
@@ -1420,20 +1539,20 @@ function Invoke-InstallRun {
         $scItem = Find-ShortcutItem -Items $items -Shortcut $binName -ExactOnly
         if ($scItem) {
             if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($scItem.Label)...                                                   " }
-            $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
-            exit $rc
+            Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
+            exit $LASTEXITCODE
         }
         $sole = Select-SoleEntry -Items $items
         if ($sole) {
             if (-not $SILENT) { Write-Host "`r[scoopx] Running $($sole.Label)...                                                   " }
-            $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
-            exit $rc
+            Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $sole -ExtraArgs $BIN_ARGS
+            exit $LASTEXITCODE
         }
         $scItem = Find-ShortcutItem -Items $items -Shortcut $binName
         if ($scItem) {
             if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($scItem.Label)...                                                   " }
-            $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
-            exit $rc
+            Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $scItem -ExtraArgs $BIN_ARGS
+            exit $LASTEXITCODE
         }
         Invoke-InstallList -PkgName $pkgName
         return
@@ -1476,8 +1595,8 @@ function Invoke-Shortcut {
         $selected = Find-ShortcutItem -Items $items -Shortcut $wantShortcut
         if ($selected) {
             if (-not $SILENT) { Write-Host "`r[scoopx] Running shortcut $($selected.Label)...                                                   " }
-            $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected -ExtraArgs $BIN_ARGS
-            exit $rc
+            Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected -ExtraArgs $BIN_ARGS
+            exit $LASTEXITCODE
         }
         # `--from <pkg> <bin>` may name a bin rather than a shortcut; when it
         # does, fall through to the normal bin resolution in Invoke-InstallRun.
@@ -1486,7 +1605,8 @@ function Invoke-Shortcut {
                 $_.Type -eq 'bin' -and (
                     $_.Label -ieq $wantShortcut -or
                     $_.Exe -ieq $wantShortcut -or
-                    [IO.Path]::GetFileNameWithoutExtension($_.Exe) -ieq $wantShortcut
+                    (Get-PathLeafParts -Path $_.Exe).Stem -ieq $wantShortcut -or
+                    (Get-PathLeafParts -Path $_.Exe).Leaf -ieq $wantShortcut
                 )
             }) | Select-Object -First 1
             if ($binItem) { Invoke-InstallRun; return }
@@ -1498,8 +1618,8 @@ function Invoke-Shortcut {
     }
 
     if ($items.Count -eq 1) {
-        $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $items[0]
-        exit $rc
+        Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $items[0]
+        exit $LASTEXITCODE
     }
 
     Write-Host "`nShortcuts in ${pkg}:`n"
@@ -1518,8 +1638,8 @@ function Invoke-Shortcut {
     }
     if (-not $selected) { Write-Host "Invalid selection."; exit 1 }
 
-    $rc = Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected
-    exit $rc
+    Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected
+    exit $LASTEXITCODE
 }
 
 function Invoke-BinPath {
@@ -1637,24 +1757,18 @@ function Invoke-HasBin {
             exit 0
         }
 
-        $names = @()
-        foreach ($binDef in (Get-ManifestBins -Manifest $m)) {
-            $names += [IO.Path]::GetFileName($binDef.Exe)
-            $names += [IO.Path]::GetFileNameWithoutExtension($binDef.Exe)
-            $names += $binDef.Label
-        }
-        if ($m.shortcuts) {
-            foreach ($s in $m.shortcuts) {
-                $exe = [IO.Path]::GetFileName($s[0])
-                $names += $exe
-                $names += [IO.Path]::GetFileNameWithoutExtension($exe)
+        # Use the same matcher as binpath/run so 'bin\XXX.exe', 'XXX.exe' and
+        # 'XXX' all answer the same question.
+        if (Find-ManifestBin -Manifest $m -BinName $target) {
+            $found = $true
+            $detail = "package $pkgName"
+        } elseif ($m.shortcuts) {
+            $items = @(Get-PackageItems -Manifest $m -AppDir '')
+            if (Find-ShortcutItem -Items $items -Shortcut $target -ExactOnly) {
+                $found = $true
+                $detail = "package $pkgName (shortcut)"
             }
         }
-
-        foreach ($n in $names) {
-            if ($n -ieq $target -or $n -ieq "$target.exe") { $found = $true; break }
-        }
-        if ($found) { $detail = "package $pkgName" }
     }
     else {
         # System mode: search PATH
@@ -1786,7 +1900,7 @@ function Resolve-TargetInCacheRoot {
     if ($Tail) {
         $candidate = Join-Path $current $Tail
         if (Test-Path -LiteralPath $candidate) { return $candidate }
-        $leaf = [IO.Path]::GetFileName($Tail)
+        $leaf = (Get-PathLeafParts -Path $Tail).Leaf
     } else {
         $leaf = $null
     }
@@ -1880,7 +1994,7 @@ function Invoke-Links {
                 $row.Note = 'target missing, found the same file in the canonical root'
             } else {
                 $row.Status = 'dead'
-                $row.Note = "target missing: run 'scoopx binpath $($info.Package) $([IO.Path]::GetFileNameWithoutExtension($info.Tail))'"
+                $row.Note = "target missing: run 'scoopx binpath $($info.Package) $((Get-PathLeafParts -Path $info.Tail).Stem)'"
             }
         } elseif ($canonical -and ($info.Hash -ne $canonicalHash)) {
             # File exists but under a root that belongs to another package.
