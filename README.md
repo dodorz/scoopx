@@ -117,6 +117,26 @@ scoopx cache [list|purge|verify] [package]
 | `https://.../app.json` | Manifest URL. |
 | `C:\path\to\app.json` | Local manifest file. |
 
+### Bin names
+
+Every place that takes a bin name (`--from`, `binpath`, `hasbin`) accepts the
+manifest form as written, with either separator:
+
+```
+scoopx --from gh 'bin\gh.exe'
+scoopx --from gh bin/gh.exe
+scoopx binpath 7zip 'bin\7zFM.exe'
+```
+
+or the flat shim name Scoop derives from it (`gh`, `7zFM`, `XXX.exe`), a
+`current\` prefix, or an absolute path printed by `binpath`. Matching runs in
+this order and stops at the first *unique* hit:
+
+1. manifest path (`bin\XXX.exe`) / shim label / file name (`XXX.exe`)
+2. suffix of the manifest path (`.\bin\XXX.exe`, `current\bin\XXX.exe`)
+3. same file stem only — rejected when two bins share it, so `bin\a\XXX.exe`
+   and `bin\b\XXX.exe` are never confused.
+
 ### Shortcut names
 
 A name given to `shortcut` / `--from` is matched against the manifest `shortcuts`:
@@ -162,6 +182,7 @@ scoopx listbin 7zip
 # Get the absolute path of a bin (the package is cached, nothing is run)
 $sevenZip = scoopx binpath 7zip 7zFM -q
 scoopx binpath aria2            # a package with a single bin is enough
+scoopx binpath gh 'bin\gh.exe'  # the manifest form works too
 
 # Dependencies: reuse the ones already installed in your Scoop (default)
 scoopx binpath 7zip 7zFM -q --verbose     # prints "Reusing ..."
