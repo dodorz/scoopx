@@ -864,9 +864,53 @@ function Get-ShellExe {
     return $(if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' })
 }
 
+function Merge-ArchManifest {
+    # Scoop merges the package's `architecture.<arch>` block into the manifest
+    # before it installs anything, so bin, shortcuts, env_set and env_add_path
+    # can live there (IrfanView declares both its bin and its shortcut inside
+    # architecture.64bit). A reader that only looks at the top level sees a
+    # package with nothing to run.
+    # -Arch short-circuits the install.json read when the caller already knows
+    # which architecture was installed (the export reads 50 roots per call).
+    param(
+        $Manifest,
+        [string]$PkgName,
+        [string]$CacheDir,
+        [string]$Arch
+    )
+    if (-not $Manifest -or -not $Manifest.architecture) { return $Manifest }
+
+    $arch = if ($Arch) { $Arch } else { $SCOOP_ARCH }
+    if (-not $arch -and $PkgName -and $CacheDir) {
+        $installJson = Join-Path (Join-Path (Join-Path (Join-Path $CacheDir 'apps') $PkgName) 'current') 'install.json'
+        if (Test-Path -LiteralPath $installJson) {
+            try {
+                $recorded = Get-Content -LiteralPath $installJson -Raw | ConvertFrom-Json
+                if ($recorded.architecture) { $arch = [string]$recorded.architecture }
+            } catch { }
+        }
+    }
+
+    $candidates = @()
+    if ($arch) { $candidates += $arch }
+    foreach ($name in @('64bit', '32bit', 'arm64')) {
+        if ($candidates -notcontains $name) { $candidates += $name }
+    }
+    foreach ($name in $candidates) {
+        $block = $Manifest.architecture.$name
+        if (-not $block) { continue }
+        foreach ($prop in @($block.PSObject.Properties)) {
+            $Manifest | Add-Member -NotePropertyName $prop.Name -NotePropertyValue $prop.Value -Force
+        }
+        break
+    }
+    return $Manifest
+}
+
 function Get-PackageManifest {
     # Load a package manifest from the real scoop buckets, falling back to the
-    # buckets junctioned inside the scoopx cache dir.
+    # buckets junctioned inside the scoopx cache dir. The architecture block is
+    # merged in, because that is where a manifest may keep bin/shortcuts.
     param(
         [string]$PkgName,
         [string]$CacheDir
@@ -881,7 +925,10 @@ function Get-PackageManifest {
         if (-not (Test-Path $buckets)) { continue }
         $file = Get-ChildItem $buckets -Recurse -Filter "$PkgName.json" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($file) {
-            try { return (Get-Content $file.FullName -Raw | ConvertFrom-Json) } catch {}
+            try {
+                $manifest = Get-Content $file.FullName -Raw | ConvertFrom-Json
+                return (Merge-ArchManifest -Manifest $manifest -PkgName $PkgName -CacheDir $CacheDir)
+            } catch { }
         }
     }
     return $null
@@ -2599,7 +2646,10 @@ function Invoke-ListBin {
         $payload = @($bins | ForEach-Object {
             [ordered]@{ label = $_.Label; exe = $_.Exe; args = @($_.Args) }
         })
+        # Always an array: a single element must not become a bare object, or a
+        # consumer cannot tell one bin from many.
         if ($payload.Count -eq 0) { Write-Output '[]' }
+        elseif ($payload.Count -eq 1) { Write-Output ('[' + ($payload[0] | ConvertTo-Json -Depth 4) + ']') }
         else { Write-Output (@($payload) | ConvertTo-Json -Depth 4) }
         exit 0
     }
@@ -3111,6 +3161,14 @@ function Get-CacheDirSize {
     return $sum
 }
 
+function Set-JsonOutputEncoding {
+    # JSON is UTF-8 on the wire. When stdout is redirected, Windows PowerShell
+    # encodes with the console code page (GBK on a Chinese system), which turns
+    # every non-ASCII description into mojibake for the consumer reading the
+    # file. Set it explicitly; the JSON views print a document and exit.
+    try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+}
+
 function Resolve-ScoopManifestValue {
     # Substitute the variables a Scoop manifest is allowed to use in env_set /
     # env_add_path, so a consumer can use the value without re-implementing
@@ -3200,7 +3258,7 @@ function Get-CacheEntryInventory {
     }
     # Anything the index does not know (an unindexed or adopted root) is read
     # back from the disk, because index.json is derived metadata.
-    if ($pkg -and $root -and ((-not $version) -or (-not $arch) -or (-not $bucket))) {
+    if ($pkg -and $root -and ((-not $version) -or (-not $arch))) {
         $meta = Get-CacheRootMetadata -Root $root -Package $pkg
         if (-not $version) { $version = $meta.Version }
         if (-not $arch) { $arch = $meta.Arch }
@@ -3221,6 +3279,10 @@ function Get-CacheEntryInventory {
             try { $manifest = Get-Content -LiteralPath $localManifest -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $manifest = $null }
         }
         if (-not $manifest) { $manifest = Get-PackageManifest -PkgName $pkg -CacheDir $root }
+        # The cached manifest.json is the bucket file, not scoop's merged copy, so
+        # a package that declares its bin/shortcut per architecture (IrfanView)
+        # would otherwise come out with nothing to run.
+        $manifest = Merge-ArchManifest -Manifest $manifest -PkgName $pkg -CacheDir $root -Arch $arch
     }
 
     $bins = @()
@@ -3277,17 +3339,21 @@ function Get-CacheEntryInventory {
             if ($f.Extension -notin @('.shim', '.cmd', '.bat', '.exe', '.ps1')) { continue }
             $target = if ($f.Extension -in @('.shim', '.cmd', '.bat')) { Get-ShimTarget -Path $f.FullName } else { $f.FullName }
             $label = $f.BaseName
+            $targetExists = if ($target) { [bool](Test-Path -LiteralPath $target) } else { $false }
             $shims += [ordered]@{
                 label  = $label
                 path   = $f.FullName
                 target = $target
-                exists = if ($target) { [bool](Test-Path -LiteralPath $target) } else { $false }
+                exists = $targetExists
             }
-            $shimTargetPath = if ($target) { $target } else { $f.FullName }
-            $dedupe = $shimTargetPath.ToLowerInvariant()
+            # A shim whose target is gone cannot be launched directly, and a
+            # consumer must not be handed the .shim/.cmd file as if it were an
+            # executable. It stays in `shims` as information only.
+            if (-not $targetExists) { continue }
+            $dedupe = ([string]$target).ToLowerInvariant()
             if ($seen.ContainsKey($dedupe)) { continue }
             $seen[$dedupe] = $true
-            $points += [ordered]@{ label = $label; kind = 'shim'; path = $shimTargetPath; args = @() }
+            $points += [ordered]@{ label = $label; kind = 'shim'; path = $target; args = @() }
         }
     }
 
@@ -3429,6 +3495,7 @@ function Invoke-CacheExport {
     # which is unacceptable for something a launcher calls on every rescan.
     param([string]$Filter, [bool]$WithSize, [bool]$Compress)
 
+    Set-JsonOutputEncoding
     $cacheRoot = Join-Path $SCOOPX_DATA 'cache'
     $rows = @()
     foreach ($en in @(Get-CacheEntries)) {
@@ -3503,6 +3570,7 @@ function Invoke-CacheFind {
         Write-Host "Usage: scoopx cache find <name> [--json]"
         exit 1
     }
+    if ($AsJson) { Set-JsonOutputEncoding }
     $all = @(Get-CachedEntryPoints)
     $want = $Name
     if ($want.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $want = $want.Substring(0, $want.Length - 4) }
@@ -3575,6 +3643,7 @@ function Invoke-CacheList {
     }
 
     if ($AsJson) {
+        Set-JsonOutputEncoding
         $payload = @($rows | Sort-Object package, version, arch |
             Select-Object package, version, arch, size, status, installed, key)
         # Windows PowerShell 5.1 turns single-element arrays into bare objects,
