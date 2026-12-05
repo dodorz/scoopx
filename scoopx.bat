@@ -175,7 +175,8 @@ function Show-Help {
                 Write-Host "Exit codes: 0 = printed a path, 1 = package/bin not found."
             }
             'links' {
-                Write-Host "Usage: scoopx links [check|fix] [--dry-run] [--json] [--system]"                Write-Host ""
+                Write-Host "Usage: scoopx links [check|fix] [--dry-run] [--json] [--system]"
+                Write-Host ""
                 Write-Host "Audits the shortcuts scoopx owns and reports ones that are dead or"
                 Write-Host "that point into another package's cache root."
                 Write-Host ""
