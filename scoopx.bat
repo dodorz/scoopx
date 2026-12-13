@@ -1,7 +1,7 @@
 @echo off
 setlocal
 where pwsh >nul 2>nul && set "PS_EXE=pwsh" || set "PS_EXE=powershell"
-"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -Command "$c=[IO.File]::ReadAllText('%~f0');$m='__EMBEDDED_PS_START__';$i=$c.LastIndexOf($m);$nl=[char]10;$j=$c.IndexOf($nl,$i);$s=$c.Substring($j+1).TrimEnd();$p='%~f0';$d=Split-Path -Parent $p;$a='$PSCommandPath='''+$p+'''; $PSScriptRoot='''+$d+'''; $MyInvocation=[PSCustomObject]@{MyCommand=[PSCustomObject]@{Path='''+$p+'''}}; ';if($s -match '(?s)^\s*param\s*\('){$x=0;for($k=$s.IndexOf('(');$k -lt $s.Length;$k++){if($s[$k] -eq '('){$x++}elseif($s[$k] -eq ')'){$x--;if($x -eq 0){break}}};$s=$s.Substring(0,$k+1)+[char]10+$a+$s.Substring($k+1).TrimStart([char]13,[char]10)}else{$s=$a+$s};&([ScriptBlock]::Create($s)) @args" %*
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -Command "$c=[IO.File]::ReadAllText('%~f0');$m='__EMBEDDED_PS_START__';$i=$c.LastIndexOf($m);$nl=[char]10;$j=$c.IndexOf($nl,$i);$s=$c.Substring($j+1).TrimEnd();$p='%~f0';$d=Split-Path -Parent $p;$a='$PSCommandPath='''+$p+'''; $PSScriptRoot='''+$d+'''; $MyInvocation=[PSCustomObject]@{MyCommand=[PSCustomObject]@{Path='''+$p+'''}}; ';if($s -match '(?s)^\s*param\s*\('){$x=0;for($k=$s.IndexOf('(');$k -lt $s.Length;$k++){if($s[$k] -eq '('){$x++}elseif($s[$k] -eq ')'){$x--;if($x -eq 0){break}}};$s=$s.Substring(0,$k+1)+[char]10+$a+$s.Substring($k+1).TrimStart([char]13,[char]10)}else{$s=$a+$s};$sxG=[Environment]::GetCommandLineArgs();$sxK=[Array]::IndexOf($sxG,'-Command');$sxT=@($args);if($sxK -ge 0){$sxK+=2;$sxT=@();if($sxG.Count -gt $sxK){$sxT=@($sxG[$sxK..($sxG.Count-1)])}};&([ScriptBlock]::Create($s)) @sxT #" %*
 exit /b %errorlevel%
 
 #__EMBEDDED_PS_START__

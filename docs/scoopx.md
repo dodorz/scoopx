@@ -45,7 +45,8 @@ helpers (`scoopx hasbin --from 7zip 7zfm`).
 
 1. A few `cmd.exe` lines that locate `pwsh` (PowerShell 7+) or fall back to
    Windows PowerShell 5.1, read the file, cut everything after the marker
-   `#__EMBEDDED_PS_START__` and execute it as a script block, forwarding `%*`.
+   `#__EMBEDDED_PS_START__` and execute it as a script block, forwarding the
+   caller's arguments.
 2. The PowerShell implementation, starting at that marker.
 
 Because the PowerShell code is created with `[ScriptBlock]::Create`, the
@@ -54,6 +55,30 @@ the script can still resolve its own location.
 
 > The file must keep **CRLF** line endings; `.gitattributes` opts `*.bat` out of
 > EOL normalization so `cmd.exe` keeps working.
+
+#### Passing the arguments through `-Command`
+
+The embedded script block cannot simply read `$args`: everything after
+`-Command` is part of the *PowerShell command line*, and PowerShell re-tokenizes
+it as PowerShell source text. A quoted argument such as
+`"C:\~\Sync\Raw\vsrustium Visual Studio Code，使用 Rust 重写.md"` therefore
+loses its quotes and arrives as four separate arguments, and characters like
+`;`, `&` or `$` are treated as syntax or expanded instead of passed on.
+
+The prelude avoids that by reading the argument vector `cmd.exe` already built
+for the `powershell.exe` process — `[Environment]::GetCommandLineArgs()` —
+skipping past the `-Command` switch, and forwarding the remainder to the script
+block with `& $sb @sxT`. That vector was split by the same `cmd.exe` rule that
+produced the caller's line, so spaces, quotes, trailing backslashes and
+special characters survive verbatim.
+
+The trailing `%*` on that line is still required: it is what makes `cmd.exe`
+place the caller's arguments on the PowerShell command line in the first place,
+and that command line is the vector the prelude reads back. The `#` right
+before it opens a PowerShell comment so the `%*` text is not also evaluated as
+PowerShell source, which would reintroduce the re-tokenization the prelude
+just avoided. Remove either the `%*` or the `#` and the argument vector either
+disappears or is double-parsed.
 
 ### 2.2 One run, step by step
 
