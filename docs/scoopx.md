@@ -84,8 +84,8 @@ disappears or is double-parsed.
 
 1. **Parse arguments.** Subcommands (`shortcut`, `binpath`, `links`, `listbin`,
    `hasbin`, `cache`, `help`), options (`--from`, `--shortcut`,
-   `--isolated`, `--no-cache`, `--keep`, `--silent`, `--verbose`, `--arch`, …),
-   then the binary (or shortcut) and its arguments.
+   `--isolated`, `--no-cache`, `--keep`, `--silent`, `--verbose`, `--async`,
+   `--wait`, `--arch`, …), then the binary (or shortcut) and its arguments.
 
    `--help` / `-h` documents the subcommand it follows (`scoopx cache verify
    --help`), and falls back to the top-level help only when nothing is being
@@ -118,7 +118,10 @@ disappears or is double-parsed.
    - renames the cache directory if the final hash differs;
    - records the entry in `index.json`.
 7. **Run the binary.** `Run-WithEnv` replays the recorded `env_add.json`
-   variables, then invokes the resolved executable and forwards its exit code.
+   variables, then invokes the resolved executable. A GUI image is started
+   detached (the console window closes with scoopx); a console image is waited
+   for and its exit code forwarded. `--async` / `--wait` override the decision
+   (see 3.7).
 
 ### 2.3 Resolving which binary to run
 
@@ -367,6 +370,9 @@ files (an empty `current` left by a failed install is residue, not a hit).
 
 ### 3.2 Options
 
+scoopx's own options must come *before* the binary (`scoopx --wait mpv`); once
+the first positional is known, the rest of the line belongs to the program.
+
 | Option | Meaning |
 |---|---|
 | `--from <pkg>` | Package spec instead of the first positional argument. |
@@ -384,6 +390,8 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `--keep` | Keep the cache directory after the run (debugging). Also stops a failed run from deleting the root it created. |
 | `-q`, `--silent` | Suppress progress output. |
 | `--verbose` | Print cache decisions and install steps. |
+| `--async`, `--gui` | Do not wait: exit at once, no console kept open. Forced on a console program, its output is lost. `--gui` is an alias of `--async`. |
+| `--wait` | Force the waiting launch whatever the image is. |
 | `--json` | Machine-readable output for `cache` / `binpath` / `links check` / `listbin` / `cache find`. |
 | `--no-size` | With `cache list`: skip the recursive size walk. |
 | `--size` | With `cache export`: add a per-root `size`. |
@@ -452,9 +460,87 @@ scoopx cache purge 7zip
 
 | Code | Meaning |
 |---|---|
-| `0` | Success; for `hasbin`: found; for `binpath`: path printed; for `links check`: nothing wrong. |
+| `0` | Success; for `hasbin`: found; for `binpath`: path printed; for `links check`: nothing wrong. For a detached (GUI) launch: the program was started, scoopx no longer waits, so the program's exit code is not available. |
 | `1` | Failure; for `hasbin`: not found/missing package; for `binpath`: package/bin not found; for `links`: links need attention or could not be fixed. |
 | other | The exit code of the binary that was run. |
+
+### 3.7 The console window: GUI vs console, and `--async` / `--wait`
+
+`scoopx` is a batch file, so the console window it runs in belongs to
+`cmd.exe` and `powershell.exe`, not to the program being started. A GUI program
+(mpv, 7-Zip, …) never creates a console of its own, yet the window used to stay
+on screen for the program's whole lifetime, because both `cmd.exe` and
+PowerShell wait for their child (PowerShell's `&` blocks on native programs,
+GUI ones included).
+
+By default that wait is now decided per program. Before launching, scoopx reads
+the target's PE optional header (`Subsystem` field, offset `0x44`: `2` = GUI,
+`3` = console):
+
+- **GUI image** → started detached and `scoopx` exits at once, so the console
+  window closes with scoopx instead of with the program.
+- **Console image** → run in this console and waited for, exactly as before:
+  its output, exit code and Ctrl-C handling depend on that console.
+- **Not a PE image** (a `.cmd`/`.bat` wrapper, an unreadable file) → treated as
+  a console program and waited for, because that is the safe assumption.
+
+`--async` (its old spelling `--gui` still works) and `--wait` override the
+decision:
+
+```powershell
+scoopx mpv                          # GUI image: detached, console closes
+scoopx jq '.items | length' f.json  # console image: waited for, as before
+scoopx --async some.cmd             # force the detach (output is lost)
+scoopx --wait mpv                   # force the wait: gets mpv's exit code back
+```
+
+What the detached launch does and does not do:
+
+- The detached program inherits the environment `scoopx` built for it
+  (`SCOOP`, `SCOOP_CACHE`, `env_add_path`, `env_set`), so `$dir`, `$persist_dir`
+  and dependency paths keep working.
+- The exit code is `0` once the program is running; scoopx no longer waits, so
+  the program's own exit code is lost. Use `--wait` when a script needs it.
+- When the name resolves to a Scoop shim on `PATH` (a package that is already
+  installed), the sibling `<name>.shim` file is followed to the real exe and
+  the subsystem is read from that: the shim is itself a console program that
+  waits for its target, so detaching the shim would only move the waiting into
+  a hidden console.
+- A program that *attaches* to the parent console for logging (mpv's
+  `--terminal=auto` does) may lose that log output when the console goes away.
+  A package that misbehaves can be given its own switch
+  (`scoopx mpv --terminal=no`) or forced back with `--wait`.
+- Neither flag removes the console window itself, and nothing inside the script
+  can: the window is allocated for `cmd.exe` before any scoopx code runs. To
+  avoid even the brief flash when scoopx is started from Explorer, `Win+R` or a
+  shortcut, go through the windowless entry point `scoopx.vbs` (3.8).
+
+### 3.8 The windowless entry point (`scoopx.vbs`)
+
+`scoopx.vbs` sits next to `scoopx.bat` and starts it without ever drawing a
+console window:
+
+```
+wscript.exe "C:\path\to\scoopx.vbs" mpv
+```
+
+`wscript.exe` is a GUI-subsystem program with no console of its own, and it
+starts `cmd /c scoopx.bat ...` through `WScript.Shell.Run cmdLine, 0, True`
+(window style `SW_HIDE`, wait). `cmd.exe` therefore has its console hidden from
+the moment it is created — no window is ever drawn, not even briefly — while
+scoopx still installs, resolves and launches inside that hidden console. The
+exit code comes back through `WScript.Quit`.
+
+Limits, all by design because the console is invisible:
+
+- Anything written to it (progress, `--verbose`, `help`, `listbin`, `binpath`,
+  `cache list`) is lost. Output-producing subcommands belong to `scoopx.bat`.
+- A package that would ask which bin to run (`Read-Host` selection) asks into a
+  hidden console and hangs; name the bin explicitly.
+- It is VBScript: Windows 11 24H2 demotes `vbscript` to a Feature-on-Demand,
+  and locked-down machines disable `.vbs` outright. The alternative, which
+  needs a compiler but no script host, is a small `/SUBSYSTEM:WINDOWS` launcher
+  that calls `CreateProcess("cmd.exe", "/c scoopx.bat ...", CREATE_NO_WINDOW)`.
 
 ---
 
@@ -466,5 +552,9 @@ scoopx cache purge 7zip
   isolated. Shortcuts, shell folders and persistent environment variables are
   covered; arbitrary registry writes are not.
 - Global (`-g`) installs are not supported.
+- `scoopx cache purge` (or a failed run of another package that removes a root)
+  can delete files of a program started detached (`--async`) while it is still
+  running;
+  the running image itself is protected by Windows, its data files are not.
 - `scoop install` runs in a child process, so a package that needs an
   interactive console prompt during install will stall.

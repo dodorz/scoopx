@@ -131,6 +131,9 @@ function Show-Help {
                 Write-Host "                  is optional) instead of a binary"
                 Write-Host "  --isolated      Don't reuse system scoop's apps/persist/cache"
                 Write-Host "  --silent        Suppress output"
+                Write-Host "  --async, --gui  Always start the program detached and"
+                Write-Host "                  exit at once, even for a console program"
+                Write-Host "  --wait          Never detach: wait for the program"
                 Write-Host "  --keep          Keep cache dir after run"
                 Write-Host "  --no-cache      Skip cache, force re-download"
                 Write-Host "  --verbose       Verbose output"
@@ -469,6 +472,12 @@ function Show-Help {
     Write-Host "  --silent               Suppress output"
     Write-Host "  --keep                 Keep cache dir after run"
     Write-Host "  --verbose              Verbose output"
+    Write-Host "  --async, --gui         Always start the program detached and exit at once,"
+    Write-Host "                         even when it is a console program (its output"
+    Write-Host "                         is then lost). Without either flag the PE subsystem"
+    Write-Host "                         decides: a GUI program is detached and the console"
+    Write-Host "                         closes with scoopx, a console program is waited for."
+    Write-Host "  --wait                 Never detach: wait for the program whatever it is"
     Write-Host "  --cached-only          Use the cache or fail; never install or download."
     Write-Host "                         A bin name is also resolved inside the cache, so"
     Write-Host "                         'scoopx --cached-only aria2c' runs without --from."
@@ -886,6 +895,162 @@ function Get-ShellExe {
     return $(if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' })
 }
 
+# ============================================================================
+# Launching: the console belongs to scoopx, not to the program it runs
+# ============================================================================
+# scoopx is a batch file, so its console was created for cmd.exe and
+# powershell.exe. A GUI program never gets a console of its own - and without
+# help the console would still stay on screen for the program's whole lifetime,
+# because cmd.exe and PowerShell (the `&` call operator blocks on native
+# programs, unlike cmd) both wait for the child. So the launch mode is chosen
+# per image: a GUI image is started detached and scoopx exits immediately, so
+# the console goes away with it, while a console image is waited for as before.
+
+function Get-ImageSubsystem {
+    # PE optional header, Subsystem field. It sits at offset 0x44 from the start
+    # of the optional header for PE32 and PE32+ alike, so the absolute offset is
+    # e_lfanew + 4 ('PE\0\0') + 20 (COFF header) + 0x44.
+    #   2 = IMAGE_SUBSYSTEM_WINDOWS_GUI   no console of its own
+    #   3 = IMAGE_SUBSYSTEM_WINDOWS_CUI   wants (or allocates) a console
+    # Returns $null for anything that is not a PE image: a .cmd/.bat shim, a
+    # .lnk, a text manifest, or a file that cannot be read.
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    $fs = $null
+    try {
+        $fs = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    } catch { return $null }
+    try {
+        if ($fs.Length -lt 0x48) { return $null }
+        $br = New-Object IO.BinaryReader($fs)
+        $fs.Position = 0x3C
+        $lfanew = $br.ReadInt32()
+        if ($lfanew -le 0 -or ($lfanew + 94) -gt $fs.Length) { return $null }
+        $fs.Position = $lfanew
+        if ($br.ReadUInt32() -ne 0x00004550) { return $null }
+        $fs.Position = $lfanew + 92
+        return $br.ReadUInt16()
+    } catch {
+        return $null
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+function ConvertTo-QuotedArg {
+    # Windows argument quoting (the rules CommandLineToArgvW uses), needed only
+    # on Windows PowerShell 5.1, where ProcessStartInfo has no ArgumentList.
+    param([string]$Value)
+    if ($null -eq $Value) { return '""' }
+    if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') { return $Value }
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq '\') { $backslashes++; continue }
+        if ($ch -eq '"') { [void]$sb.Append(('\' * ($backslashes * 2 + 1)) + '"'); $backslashes = 0; continue }
+        if ($backslashes -gt 0) { [void]$sb.Append('\' * $backslashes); $backslashes = 0 }
+        [void]$sb.Append($ch)
+    }
+    if ($backslashes -gt 0) { [void]$sb.Append('\' * ($backslashes * 2)) }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Start-ChildNoWait {
+    # Start a program as a child that outlives scoopx.
+    #   UseShellExecute = false  keeps the environment Run-WithEnv just built
+    #                            (SCOOP, SCOOP_CACHE, env_add_path, ...) and
+    #                            avoids the ShellExecute quoting mess.
+    #   CreateNoWindow  = true   CREATE_NO_WINDOW: if the child does need a
+    #                            console it gets one with no window at all -
+    #                            unlike Start-Process -WindowStyle Hidden, which
+    #                            draws the window first and hides it after.
+    # Also the reason Start-Process is not used: it does not wait only if you
+    # ask it not to, and it re-quotes arguments itself.
+    param(
+        [string]$Path,
+        [array]$Arguments = @(),
+        [string]$WorkingDirectory
+    )
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Path
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    if (-not $WorkingDirectory) { $WorkingDirectory = (Get-Location).Path }
+    $psi.WorkingDirectory = $WorkingDirectory
+    if ($psi.PSObject.Properties['ArgumentList']) {
+        foreach ($a in $Arguments) { $psi.ArgumentList.Add([string]$a) }
+    } else {
+        $psi.Arguments = (@($Arguments) | ForEach-Object { ConvertTo-QuotedArg ([string]$_) }) -join ' '
+    }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($VERBOSE) { Write-Host "[verbose] Detached: $Path (pid $($proc.Id))" -ForegroundColor Yellow }
+    return $proc
+}
+
+function Resolve-ShimTarget {
+    # A Scoop shim is a console program that starts the real exe and waits for
+    # it, so detaching the shim would just move the waiting into another (hidden)
+    # console. Follow '<name>.shim' to the target it names instead. Used only
+    # when the name was found on PATH - a name served from the scoopx cache is
+    # already the real exe.
+    param([string]$Path)
+    if (-not $Path) { return $null }
+    $shim = [IO.Path]::ChangeExtension($Path, '.shim')
+    if (-not (Test-Path -LiteralPath $shim -PathType Leaf)) { return $null }
+    try { $lines = @(Get-Content -LiteralPath $shim -ErrorAction Stop) } catch { return $null }
+    $pathLine = $lines | Where-Object { $_ -match '^\s*path\s*=' } | Select-Object -First 1
+    if (-not $pathLine) { return $null }
+    # A shim that also sets environment variables for its target cannot be
+    # bypassed without losing them, so it is left alone (and kept as a
+    # console-level waiter) rather than half-reproduced here.
+    if ($lines | Where-Object { $_ -match '^\s*env\s*=' }) { return $null }
+    $target = ($pathLine -replace '^\s*path\s*=\s*', '').Trim().Trim('"')
+    if (-not $target -or -not (Test-Path -LiteralPath $target -PathType Leaf)) { return $null }
+    $shimArgs = @()
+    $argsLine = $lines | Where-Object { $_ -match '^\s*args\s*=' } | Select-Object -First 1
+    if ($argsLine) {
+        $raw = ($argsLine -replace '^\s*args\s*=\s*', '').Trim()
+        if ($raw) { $shimArgs = @($raw -split '\s+' | Where-Object { $_ }) }
+    }
+    return [PSCustomObject]@{ Path = $target; Args = $shimArgs }
+}
+
+function Invoke-PackageBinary {
+    # The one place a package's program is started. The launch mode is decided
+    # per image: a GUI image is detached, so the console closes with scoopx
+    # instead of staying for the program's lifetime, while a console image is
+    # run here and waited for (detaching it would cost it its output).
+    # `--async` (alias `--gui`) forces the detach, `--wait` forces the wait, and
+    # with neither the PE subsystem decides.
+    param(
+        [string]$Path,
+        [array]$Arguments = @()
+    )
+    if ($LAUNCH_MODE -ne 'wait') {
+        $subsystem = Get-ImageSubsystem -Path $Path
+        if (($LAUNCH_MODE -eq 'async') -or ($subsystem -eq 2)) {
+            if ($LAUNCH_MODE -eq 'async' -and $subsystem -ne 2 -and -not $SILENT) {
+                Write-Host "[scoopx] --async: '$([IO.Path]::GetFileName($Path))' is not a GUI image; detaching it anyway, so its console output is lost." -ForegroundColor Yellow
+            }
+            try {
+                $null = Start-ChildNoWait -Path $Path -Arguments $Arguments
+                $global:LASTEXITCODE = 0
+                return
+            } catch {
+                # Cannot detach (locked, gone, permissions): fall through and run
+                # it here rather than failing the whole run.
+                if (-not $SILENT) { Write-Host "[scoopx] could not start '$([IO.Path]::GetFileName($Path))' detached ($($_.Exception.Message)); running it in this console." -ForegroundColor Yellow }
+            }
+        }
+    }
+    & $Path @Arguments
+    # $LASTEXITCODE is set in this function's scope; the callers finish with
+    # `exit $LASTEXITCODE`, so hand it up explicitly.
+    $global:LASTEXITCODE = $LASTEXITCODE
+}
+
 function Invoke-ScoopDownload {
     # Fill the download cache *before* the Start Menu folder is moved aside.
     #
@@ -1218,7 +1383,7 @@ function Invoke-PackageItem {
                 Write-Host "  Also searched under: $(Join-Path $AppDir 'current')" -ForegroundColor Red
                 exit 1
             }
-            & $src @($entry.Args + $extra)
+            Invoke-PackageBinary -Path $src -Arguments @($entry.Args + $extra)
         } else {
             $src = Resolve-PackageBinary -AppDir $AppDir -CacheDir $CacheDir -ExePath $entry.Exe -Label $null
             if (-not $src) {
@@ -1227,7 +1392,7 @@ function Invoke-PackageItem {
                 Write-Host ("  Tried: " + ($tried -join ' ; ')) -ForegroundColor Red
                 exit 1
             }
-            & $src
+            Invoke-PackageBinary -Path $src
         }
     }
 }
@@ -2522,7 +2687,26 @@ function Invoke-Default {
         if ($found) {
             if ($VERBOSE) { Write-Host "[verbose] Found system cmd: $($found.Source)" -ForegroundColor Yellow }
             if ($VERBOSE) { Write-Host "[verbose] Invoking: & $BIN @BIN_ARGS ($($BIN_ARGS.Count) args)" -ForegroundColor Yellow }
-            & $BIN @BIN_ARGS
+            # A name found on PATH may be a Scoop shim, and a shim is itself a
+            # console program that waits for the real exe - detaching it would
+            # only hide the waiting in another console. So look at what it
+            # points to before deciding. When the decision is to wait (a
+            # console target, or --wait), the plain invocation is kept and the
+            # shim can do its own job, environment included.
+            $launchPath = $null
+            $launchArgs = $BIN_ARGS
+            if ($LAUNCH_MODE -ne 'wait' -and $found.CommandType -eq 'Application' -and $found.Source) {
+                $shim = Resolve-ShimTarget -Path $found.Source
+                $candidate = if ($shim) { $shim.Path } else { $found.Source }
+                $detachTarget = ($LAUNCH_MODE -eq 'async') -or ((Get-ImageSubsystem -Path $candidate) -eq 2)
+                if ($detachTarget) {
+                    $launchPath = $candidate
+                    if ($shim) { $launchArgs = @($shim.Args) + $BIN_ARGS }
+                    if ($VERBOSE) { Write-Host "[verbose] Launching detached: $candidate" -ForegroundColor Yellow }
+                }
+            }
+            if ($launchPath) { Invoke-PackageBinary -Path $launchPath -Arguments $launchArgs }
+            else { & $BIN @BIN_ARGS }
             if ($VERBOSE) { Write-Host "[verbose] Exit code: $LASTEXITCODE" -ForegroundColor Yellow }
             exit $LASTEXITCODE
         } else {
@@ -2543,7 +2727,7 @@ function Invoke-Default {
             if ($VERBOSE) { Write-Host "[verbose] --cached-only: $binName -> $($cachedPoint.Path) ($($cachedPoint.Package))" -ForegroundColor Cyan }
             if (-not $SILENT) { Write-Host "`r[scoopx] Running $($cachedPoint.Name)...                                                   " }
             $pointArgs = @($cachedPoint.Args) + $BIN_ARGS
-            Run-WithEnv -CacheDir $cachedPoint.Root -ScriptBlock { & $cachedPoint.Path @pointArgs }
+            Run-WithEnv -CacheDir $cachedPoint.Root -ScriptBlock { Invoke-PackageBinary -Path $cachedPoint.Path -Arguments $pointArgs }
             exit $LASTEXITCODE
         }
     }
@@ -2571,7 +2755,7 @@ function Invoke-Default {
         if ($VERBOSE) { Write-Host "[verbose] BIN_ARGS values: $($BIN_ARGS -join '|')" -ForegroundColor Yellow }
         if (-not $SILENT) { Write-Host "`r[scoopx] Running $binToRun...                                                   " }
         if ($VERBOSE) { Write-Host "[verbose] Calling Run-WithEnv with scriptblock" -ForegroundColor Yellow }
-        Run-WithEnv -CacheDir $cacheDir -ScriptBlock { & $binPath @allArgs }
+        Run-WithEnv -CacheDir $cacheDir -ScriptBlock { Invoke-PackageBinary -Path $binPath -Arguments $allArgs }
         if ($VERBOSE) { Write-Host "[verbose] Exit code: $LASTEXITCODE" -ForegroundColor Yellow }
         exit $LASTEXITCODE
     }
@@ -2709,7 +2893,7 @@ function Invoke-InstallRun {
     if ($VERBOSE) { Write-Host "[verbose] Binary: $binPath" }
     if (-not $SILENT) { Write-Host "`r[scoopx] Running $binName...                                                   " }
 
-    Run-WithEnv -CacheDir $cacheDir -ScriptBlock { & $binPath @allArgs }
+    Run-WithEnv -CacheDir $cacheDir -ScriptBlock { Invoke-PackageBinary -Path $binPath -Arguments $allArgs }
     exit $LASTEXITCODE
 }
 
@@ -4313,6 +4497,10 @@ Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action { if ($script:
 # Parse arguments
 $SILENT = $false; $NO_CLEANUP = $false; $NO_CACHE = $false
 $VERBOSE = $false; $ISOLATED = $false; $CACHE_FIX = $false; $JSON_OUT = $false
+# Launch mode for the program: 'auto' (default: a GUI image is detached, a
+# console image is waited for), 'async' (--async / --gui: always detach) or
+# 'wait' (--wait: never detach).
+$LAUNCH_MODE = 'auto'
 $DEPS_MODE = 'real'; $DEPS_EXPLICIT = $false
 $script:SCOOP_FROM = $null; $SCOOP_INDEP = $false; $SCOOP_SKIP_HASH = $false
 $SCOOP_NO_UPDATE = $true; $SCOOP_ARCH = $null
@@ -4381,6 +4569,11 @@ while ($i -lt $allArgs.Count) {
     }
     if ($arg -eq 'repair') { $SUBCOMMAND = 'repair'; $i++; continue }
     if ($arg -eq '--silent' -or $arg -eq '-q') { $SILENT = $true; $i++; continue }
+    # --async is the honest name for "don't wait": it is about scoopx's
+    # behaviour, not about the target being a GUI program. --gui stays as an
+    # alias, because that is the spelling the flag was introduced under.
+    if ($arg -eq '--async' -or $arg -eq '--gui') { $LAUNCH_MODE = 'async'; $i++; continue }
+    if ($arg -eq '--wait') { $LAUNCH_MODE = 'wait'; $i++; continue }
     if ($arg -eq '--keep') { $NO_CLEANUP = $true; $i++; continue }
     if ($arg -eq '--no-cache' -or $arg -eq '-k') { $NO_CACHE = $true; $i++; continue }
     if ($arg -eq '--verbose') { $VERBOSE = $true; $i++; continue }
