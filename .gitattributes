@@ -2,3 +2,5 @@
 # Windows batch files must keep their bytes (CRLF) — never let git normalize them.
 *.bat -text
 *.cmd -text
+# Same for the VBScript wrapper: nothing to normalize, and it must stay CRLF.
+*.vbs -text

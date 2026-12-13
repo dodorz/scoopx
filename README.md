@@ -17,10 +17,11 @@ scoopx mdcat@2.7.0 README.md
 - **Fast repeat runs** — installs are cached by `package/version/arch` hash and reused.
 - **Reuses what you already have** — manifests come from your existing buckets, and packages already installed in your real Scoop are copied instead of re-downloaded.
 - **Single-bin packages just run** — `scoopx aria2` runs `aria2c` without asking; only ambiguous packages show a picker.
+- **GUI programs don't hold the console** — the target's PE subsystem decides: a GUI program is started detached, so the console closes with `scoopx` instead of staying for its whole lifetime, while a console program is run and waited for. `--async` / `--wait` override that.
 - **Inspection helpers** — `shortcut`, `binpath`, `listbin` and `hasbin` let you discover binaries and use them from scripts.
 - **Cache maintenance** — `cache [list]`, `cache purge`, `cache verify [--fix]`.
 - **Safe under failures and concurrency** — a failed install is rolled back (shortcuts, env vars, `PATH` and a cache root it created), and the writes that touch shared state serialise on one lock.
-- **Single file** — one `.bat` with embedded PowerShell, no dependencies, no install step.
+- **Single file** — one `.bat` with embedded PowerShell (plus an optional `scoopx.vbs` for launches without a console window), no dependencies, no install step.
 
 ## Requirements
 
@@ -47,13 +48,21 @@ Open a new terminal and run `scoopx --help`.
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\Tools\bin" | Out-Null
 Invoke-WebRequest https://raw.githubusercontent.com/dodorz/scoopx/main/scoopx.bat -OutFile "$HOME\Tools\bin\scoopx.bat"
+# optional: windowless entry point for Explorer, Win+R and shortcuts
+Invoke-WebRequest https://raw.githubusercontent.com/dodorz/scoopx/main/scoopx.vbs -OutFile "$HOME\Tools\bin\scoopx.vbs"
 ```
 
 Make sure `%USERPROFILE%\Tools\bin` is on your `PATH`.
 
 > Note: the file must keep the name `scoopx.bat` (or be wrapped by a `.cmd` shim that forwards `%*`).
 >
-> Keep the file's **CRLF** line endings. `cmd.exe` needs CRLF for batch files, so don't convert it to LF or let an editor "normalize" it. `.gitattributes` disables EOL conversion for `*.bat` / `*.cmd` to keep the bytes intact.
+> Keep the file's **CRLF** line endings. `cmd.exe` needs CRLF for batch files, so don't convert it to LF or let an editor "normalize" it. `.gitattributes` disables EOL conversion for `*.bat` / `*.cmd` / `*.vbs` to keep the bytes intact.
+>
+> `scoopx.vbs` must sit next to `scoopx.bat` (it looks for it in its own folder). It is the
+> entry point that avoids the console flash: use it from Explorer, `Win+R` or a shortcut,
+> e.g. `wscript.exe "%USERPROFILE%\Tools\bin\scoopx.vbs" mpv`. It cannot show anything a
+> program writes to the console, so `help`, `listbin`, `binpath` and `cache list` still
+> belong to the `.bat`.
 
 ## Usage
 
@@ -68,6 +77,9 @@ scoopx listbin <package> [--json]
 scoopx hasbin [--from <package>] [binary]
 scoopx cache [list|export|find|purge|verify] [package]
 scoopx --version
+
+# windowless entry point (Explorer, Win+R, shortcuts)
+wscript.exe scoopx.vbs <bin> [args...]
 ```
 
 ### Commands
@@ -109,6 +121,8 @@ scoopx --version
 | `--silent`, `-q` | Suppress progress output. |
 | `--keep` | Keep the cache directory after the run. |
 | `--verbose` | Verbose diagnostics. |
+| `--async`, `--gui` | Do not wait: `scoopx` exits at once and the console closes with it. Not needed for a GUI program, which is detached by default; forcing it on a console program loses its output. `--gui` is an alias of `--async`. |
+| `--wait` | Wait for the program whatever it is, and forward its exit code. |
 | `--json` | With `cache` / `binpath` / `links check` / `listbin` / `cache find`: machine-readable output. |
 | `--no-size` | With `cache list`: skip the recursive size walk. |
 | `--size` | With `cache export`: add a per-root `size` (off by default). |
@@ -117,6 +131,14 @@ scoopx --version
 | `--dry-run` | With `links fix`: show what would change, modify nothing. |
 | `--system` | With `links`: also scan the real Start Menu and Desktop. |
 | `--help`, `-h` | Show help. |
+
+> By default the program's PE subsystem decides: a GUI program is started
+> detached, so the console window closes with `scoopx` instead of staying open
+> for its whole lifetime, while a console program is waited for as before.
+>
+> scoopx reads its own options only *before* the binary: `scoopx --wait mpv`,
+> not `scoopx mpv --wait` (the latter is handed to mpv). This is the same rule
+> that keeps `scoopx jq --help` reaching jq.
 
 ### Indexing the cache from another tool
 
