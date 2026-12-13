@@ -92,6 +92,24 @@ disappears or is double-parsed.
    run yet. After a package name it is passed through, so `scoopx jq --help`
    asks jq, not scoopx. `scoopx help <command> [action]` prints the same text
    without needing the subcommand position.
+
+   **Only the first word is the program.** `scoopx <pkg> <bin> ...` looks like
+   `--from` but is not: `<pkg>` is taken as the binary and `<bin>` becomes its
+   first argument. Programs usually accept the stray word and then misbehave
+   quietly — `scoopx IrfanView i_view64 pic.jpg` makes IrfanView treat its
+   argument list as the browse list, so “next file” stops at that one image and
+   the folder looks empty of everything else. The shape is only ambiguous, never
+   provably wrong, so scoopx reports it instead of re-parsing the line:
+
+   ```
+   [scoopx] Note: 'i_view64' is a bin of 'IrfanView'; only the first word on the line is
+   [scoopx]       the program, so 'i_view64' is passed to 'IrfanView' as an argument.
+   [scoopx]       To run that bin:  scoopx --from IrfanView i_view64 pic.jpg
+   ```
+
+   The check is limited to a `<bin>` that the package actually declares, and a
+   `<bin>` that begins with `-` is never considered, so ordinary
+   `scoopx <program> <flags>` lines stay quiet.
 2. **Normalize the package spec.** `7zip`, `gh@2.7.0`, `main/aria2`,
    `https://…/app.json`, `C:\…\app.json` are all reduced to
    `{ name, version, url, path }`.

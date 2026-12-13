@@ -449,6 +449,10 @@ function Show-Help {
     Write-Host "  bin\XXX.exe   bin/XXX.exe   .\bin\XXX.exe   current\bin\XXX.exe"
     Write-Host "or by the flat shim name scoop derives from it:   XXX   or   XXX.exe"
     Write-Host ""
+    Write-Host "Only the first word on the line is the program. 'scoopx <pkg> <bin> ...' is"
+    Write-Host "not --from: <bin> is passed to <pkg> as an argument. Use 'scoopx <bin> ...'"
+    Write-Host "or 'scoopx --from <pkg> <bin> ...'."
+    Write-Host ""
     Write-Host "Shortcuts (--from):"
     Write-Host "  <name> matches a manifest shortcut label ('7-Zip File Manager'),"
     Write-Host "  its exe ('7zFM' or '7zFM.exe'), or a substring of either. A trailing"
@@ -1180,6 +1184,82 @@ function Get-PackageManifest {
         }
     }
     return $null
+}
+
+function Read-InstalledManifest {
+    # The manifest scoop leaves beside an installed package
+    # (apps\<pkg>\current\manifest.json). One file read, deliberately: the hint
+    # below may be consulted on the fast path of every invocation, so it must
+    # not rescan the buckets - and the package that is about to run is, by
+    # definition, already installed.
+    param([string]$Root, [string]$PkgName)
+    if (-not $Root -or -not $PkgName) { return $null }
+    $file = Join-Path (Join-Path (Join-Path (Join-Path $Root 'apps') $PkgName) 'current') 'manifest.json'
+    if (-not (Test-Path -LiteralPath $file)) { return $null }
+    try { $manifest = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json } catch { return $null }
+    return (Merge-ArchManifest -Manifest $manifest -PkgName $PkgName -CacheDir $Root)
+}
+
+function Get-InstalledManifest {
+    # Fallback for callers that have no path to the package to hand: try the
+    # scoopx cache first (index lookup, then the roots on disk), then the real
+    # Scoop installation.
+    param([string]$PkgName)
+    if (-not $PkgName) { return $null }
+    $roots = @()
+    $cacheRoot = Resolve-CachedPackageRoot -Package $PkgName
+    if ($cacheRoot) { $roots += $cacheRoot }
+    if ($env:SCOOP_REAL) { $roots += $env:SCOOP_REAL }
+    $roots += (Join-Path $env:USERPROFILE 'scoop')
+    foreach ($root in $roots) {
+        $manifest = Read-InstalledManifest -Root $root -PkgName $PkgName
+        if ($manifest) { return $manifest }
+    }
+    return $null
+}
+
+function Show-PackageBinMisreadHint {
+    # `scoopx <package> <bin> [args...]` reads like `--from` but is not: only the
+    # first word on the line is the program, so every later word is handed to it
+    # as an argument. A program normally swallows the stray word and then
+    # misbehaves quietly - `scoopx IrfanView i_view64 pic.jpg` makes IrfanView
+    # treat its argument list as the browse list, so 'next file' stops dead at
+    # that one image - which looks like a bug in the program rather than in the
+    # command line.
+    # Reported instead of corrected: re-parsing the line behind the user's back
+    # would change what an already-correct invocation does, and the shape is
+    # only ambiguous, never provably wrong.
+    #
+    # ExePath is where the name on PATH really leads. Reading the package out of
+    # it ('<root>\apps\<pkg>\current\...') costs one Test-Path and keeps this
+    # out of the cache scan that Resolve-CachedPackageRoot would do.
+    param(
+        [string]$Name,
+        [array]$Leading,
+        [string]$ExePath,
+        $Manifest
+    )
+    if ($SILENT -or -not $Name -or -not $Leading -or @($Leading).Count -lt 1) { return }
+    $first = [string]@($Leading)[0]
+    # A flag is never a bin name, and a path is never a package name.
+    if (-not $first -or $first -like '-*' -or $Name -match '[\\/]') { return }
+    $pkg = $Name
+    if (-not $Manifest -and $ExePath) {
+        $where = [regex]::Match($ExePath, '^(?<root>.+?)[\\/]apps[\\/](?<pkg>[^\\/]+)[\\/]current[\\/]', 'IgnoreCase')
+        if ($where.Success) {
+            $pkg = $where.Groups['pkg'].Value
+            $Manifest = Read-InstalledManifest -Root $where.Groups['root'].Value -PkgName $pkg
+        }
+    }
+    if (-not $Manifest) { $Manifest = Get-InstalledManifest -PkgName $Name }
+    if (-not $Manifest) { return }
+    if (-not (Find-ManifestBin -Manifest $Manifest -BinName $first)) { return }
+    $rest = @($Leading | Select-Object -Skip 1)
+    $suggestion = (@('scoopx', '--from', $pkg, $first) + $rest |
+        ForEach-Object { ConvertTo-QuotedArg ([string]$_) }) -join ' '
+    Write-Host "[scoopx] Note: '$first' is a bin of '$pkg'; only the first word on the line is" -ForegroundColor Yellow
+    Write-Host "[scoopx]       the program, so '$first' is passed to '$pkg' as an argument." -ForegroundColor Yellow
+    Write-Host "[scoopx]       To run that bin:  $suggestion" -ForegroundColor Yellow
 }
 
 function Get-PackageItems {
@@ -2693,11 +2773,19 @@ function Invoke-Default {
             # points to before deciding. When the decision is to wait (a
             # console target, or --wait), the plain invocation is kept and the
             # shim can do its own job, environment included.
-            $launchPath = $null
-            $launchArgs = $BIN_ARGS
-            if ($LAUNCH_MODE -ne 'wait' -and $found.CommandType -eq 'Application' -and $found.Source) {
+            $shim = $null
+            $candidate = $null
+            if ($found.CommandType -eq 'Application' -and $found.Source) {
                 $shim = Resolve-ShimTarget -Path $found.Source
                 $candidate = if ($shim) { $shim.Path } else { $found.Source }
+            }
+            # `scoopx <package> <bin> ...` also lands here whenever the package
+            # name is itself on PATH (a Scoop shim), which is exactly the shape
+            # that silently forwards <bin> to the program.
+            Show-PackageBinMisreadHint -Name $BIN -Leading $BIN_ARGS -ExePath $candidate
+            $launchPath = $null
+            $launchArgs = $BIN_ARGS
+            if ($LAUNCH_MODE -ne 'wait' -and $candidate) {
                 $detachTarget = ($LAUNCH_MODE -eq 'async') -or ((Get-ImageSubsystem -Path $candidate) -eq 2)
                 if ($detachTarget) {
                     $launchPath = $candidate
@@ -2745,6 +2833,10 @@ function Invoke-Default {
     $pkgName = (Get-PackageSpec -Spec $pkg).Name
     $manifest = Get-PackageManifest -PkgName $pkgName -CacheDir $cacheDir
     $appDir = Join-Path (Join-Path $cacheDir 'apps') $pkgName
+    # The first word was taken as the package instead of as a bin (`scoopx 7zip
+    # 7zfm ...`): the second word, which the caller meant as the bin, is about
+    # to be handed to the package's sole entry as an argument.
+    Show-PackageBinMisreadHint -Name $pkgName -Leading $BIN_ARGS -Manifest $manifest
     $resolved = Resolve-BinEntry -CacheDir $cacheDir -PkgName $pkgName -BinName $binToRun -Manifest $manifest
 
     if ($resolved) {
