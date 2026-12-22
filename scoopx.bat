@@ -20,6 +20,8 @@ exit /b %errorlevel%
     scoopx cache
     scoopx cache verify --fix
     scoopx cache purge 7zip
+    scoopx upgrade
+    scoopx upgrade 7zip --dry-run
 #>
 
 $ErrorActionPreference = 'Stop'
@@ -28,7 +30,7 @@ $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 # says otherwise. It is read by the helpers below at call time, so the option
 # parser can still reassign it before anything touches the cache.
 $SCOOPX_DATA = if ($env:SCOOPX_DATA) { $env:SCOOPX_DATA } else { Join-Path $env:LOCALAPPDATA 'scoopx' }
-$VERSION = '1.11.0'
+$VERSION = '1.12.0'
 $script:SCOOPX_LOCK_DEPTH = 0
 $script:SCOOPX_LOCK_HELD = 0
 
@@ -68,12 +70,12 @@ function Resolve-ExistingCacheRoot {
     $candidates = @()
     foreach ($key in $hits) {
         $root = Join-Path (Join-Path $SCOOPX_DATA 'cache') $key
-        $pkgDir = Join-Path (Join-Path $root 'apps') $Package
-        $dir = @(Get-ChildItem -LiteralPath $pkgDir -Directory -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -ne 'current' } | Select-Object -First 1)
-        $ver = if ($dir.Count -gt 0) { $dir[0].Name } else { $null }
-        if ($Version -and $ver -and ($ver -ne $Version)) { continue }
+        # The version comes from the root's `current` junction, not from the
+        # first version directory: after an upgrade both versions exist and the
+        # old one would otherwise be reported.
         $meta = Get-CacheRootMetadata -Root $root -Package $Package
+        $ver = $meta.Version
+        if ($Version -and $ver -and ($ver -ne $Version)) { continue }
         if ($Arch -and $Arch -ne 'unknown' -and $meta.Arch -and ($meta.Arch -ne $Arch)) { continue }
         $candidates += [PSCustomObject]@{ Key = $key; Root = $root; Version = $ver; Meta = $meta }
     }
@@ -141,6 +143,39 @@ function Show-Help {
                 Write-Host "When the package exposes exactly one bin it is run without asking."
                 Write-Host "A name that matches a manifest shortcut is run as that shortcut"
                 Write-Host "(the .lnk extension is optional), e.g. 'scoopx --from 7zip 7zfm'."
+            }
+            'upgrade' {
+                Write-Host "Usage: scoopx upgrade [package...] [--dry-run]"
+                Write-Host ""
+                Write-Host "Moves cached packages to the version their bucket manifest now"
+                Write-Host "names, by running Scoop's own 'scoop update <package>' inside the"
+                Write-Host "cache root - download, unpack, current junction, shims and the"
+                Write-Host "manifest-driven env are Scoop's, not a second implementation."
+                Write-Host "Without a package every cached package is checked."
+                Write-Host ""
+                Write-Host "  scoopx upgrade              Upgrade everything in the cache"
+                Write-Host "  scoopx upgrade 7zip aria2   Upgrade just these"
+                Write-Host "  scoopx upgrade --dry-run    Show what would be upgraded"
+                Write-Host ""
+                Write-Host "Only roots keyed by package/arch are upgraded. A root cached from a"
+                Write-Host "pinned spec ('scoopx gh@2.7.0', 'gh@latest') was asked for that"
+                Write-Host "version, so it is reported and left alone; cache it as plain 'gh'"
+                Write-Host "to track the latest version."
+                Write-Host ""
+                Write-Host "Buckets are not refreshed: 'scoopx upgrade' sees the manifests your"
+                Write-Host "Scoop currently has, so run 'scoop update' first if a package"
+                Write-Host "reports itself current although the bucket has a newer manifest."
+                Write-Host "Shortcuts the upgrade rewrites are kept in the root's shortcuts"
+                Write-Host "store; 'scoopx links fix' relocates ones pointing at a version"
+                Write-Host "directory Scoop removed."
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --dry-run   Show the plan, change nothing"
+                Write-Host "  --silent    Suppress progress output"
+                Write-Host "  --verbose   Show the decisions (manifest version, pinned, ...)"
+                Write-Host ""
+                Write-Host "Exit codes: 0 = upgraded / already current, 1 = a package failed,"
+                Write-Host "is not cached, or has no manifest in the buckets."
             }
             'shortcut' {
                 Write-Host "Usage: scoopx shortcut <package> [shortcut[.lnk]] [args...]"
@@ -393,6 +428,7 @@ function Show-Help {
                 Write-Host "  cache       list/export/find/purge/verify the cache"
                 Write-Host "  cache list | cache export | cache find | cache purge | cache verify"
                 Write-Host "              the individual cache actions"
+                Write-Host "  upgrade     upgrade cached packages (all when none is named)"
                 Write-Host "  help        this text"
                 Write-Host ""
                 Write-Host "--help documents a scoopx command only where scoopx owns the"
@@ -414,6 +450,7 @@ function Show-Help {
     Write-Host "       scoopx hasbin [--from <package>] [binary]"
     Write-Host "       scoopx cache [list|export|find|purge|verify] [package]"
     Write-Host "       scoopx cache export [--json] [--size]"
+    Write-Host "       scoopx upgrade [package...] [--dry-run]"
     Write-Host ""
     Write-Host "Commands:"
     Write-Host "  <bin> [args...]               Run bin (system or package)"
@@ -435,6 +472,7 @@ function Show-Help {
     Write-Host "  cache purge <pkg>             Remove specific package from cache (index or disk)"
     Write-Host "  cache verify [--fix]          Diff the roots on disk against index.json;"
     Write-Host "                                --fix removes broken roots and re-indexes usable ones"
+    Write-Host "  upgrade [pkg...]              Upgrade cached packages in place (all when omitted)"
     Write-Host "  help [command]                Help for a command, or for one cache action"
     Write-Host "                                (e.g. 'scoopx help cache verify')"
     Write-Host ""
@@ -493,8 +531,8 @@ function Show-Help {
     Write-Host "  --compress             Cache export: single-line JSON"
     Write-Host ""
     Write-Host "Help:"
-    Write-Host "  scoopx help <command>        Document a command: install, shortcut, binpath,"
-    Write-Host "                               links, listbin, hasbin, cache, repair, help"
+    Write-Host "  scoopx help <command>        Document a command: install, upgrade, shortcut,"
+    Write-Host "                               binpath, links, listbin, hasbin, cache, repair, help"
     Write-Host "  scoopx <command> --help      The same, asked from the command itself"
     Write-Host "  scoopx help cache <action>   Document cache list, export, find, purge or verify"
     Write-Host ""
@@ -1897,15 +1935,36 @@ function Get-CacheRootMetadata {
     if (-not $Package -or -not $Root) { return $meta }
     $pkgDir = Join-Path (Join-Path $Root 'apps') $Package
     if (-not (Test-Path -LiteralPath $pkgDir)) { return $meta }
-    $verDir = @(Get-ChildItem -LiteralPath $pkgDir -Directory -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ne 'current' } | Select-Object -First 1)
-    if ($verDir.Count -gt 0) {
-        $meta.Version = $verDir[0].Name
-        $meta.Installed = $verDir[0].LastWriteTime.ToString('o')
+    # Scoop's `update` leaves the previous version directory next to the new
+    # one, so "the version" is what `current` points at. The newest directory
+    # is the fallback for a root whose junction is missing.
+    $verDir = $null
+    $currentPath = Join-Path $pkgDir 'current'
+    if (Test-Path -LiteralPath $currentPath) {
+        $currentItem = Get-Item -LiteralPath $currentPath -Force -ErrorAction SilentlyContinue
+        if ($currentItem -and ($currentItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $target = @($currentItem.Target)[0]
+            if ($target) {
+                $leaf = Split-Path -Leaf (([string]$target).TrimEnd('\', '/'))
+                $candidate = Join-Path $pkgDir $leaf
+                if (Test-Path -LiteralPath $candidate) {
+                    $verDir = Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
+    if (-not $verDir) {
+        $verDir = @(Get-ChildItem -LiteralPath $pkgDir -Directory -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne 'current' } |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1)[0]
+    }
+    if ($verDir) {
+        $meta.Version = $verDir.Name
+        $meta.Installed = $verDir.LastWriteTime.ToString('o')
     } else {
         $meta.Installed = (Get-Item -LiteralPath $pkgDir -Force).LastWriteTime.ToString('o')
     }
-    foreach ($dir in @((Join-Path $pkgDir 'current'), $(if ($verDir.Count -gt 0) { $verDir[0].FullName } else { $null }))) {
+    foreach ($dir in @((Join-Path $pkgDir 'current'), $(if ($verDir) { $verDir.FullName } else { $null }))) {
         if (-not $dir) { continue }
         $sj = Join-Path $dir 'install.json'
         if (-not (Test-Path -LiteralPath $sj)) { continue }
@@ -2106,6 +2165,7 @@ function Rollback-InstallJournal {
             $env:SCOOP = $Journal.ScoopEnv.SCOOP
             $env:SCOOP_CACHE = $Journal.ScoopEnv.CACHE
             $env:SCOOP_CACHE_DIR = $Journal.ScoopEnv.CACHE_DIR
+            $env:XDG_CONFIG_HOME = $Journal.ScoopEnv.XDG
             foreach ($k in @($Journal.EnvVars.Keys)) {
                 [Environment]::SetEnvironmentVariable($k, $Journal.EnvVars[$k], 'Process')
             }
@@ -2165,6 +2225,174 @@ function Rollback-InstallJournal {
     }
 }
 
+function Get-RealScoopDownloadCache {
+    # Where the real Scoop keeps downloaded archives: cache_path from
+    # ~/.config/scoop/config.json, else <scoop>\cache. $null when neither
+    # exists, which leaves scoopx's own download cache in charge.
+    param([string]$ScoopRoot)
+    if (-not $ScoopRoot) { return $null }
+    $cfgPath = Join-Path $env:USERPROFILE '.config\scoop\config.json'
+    if (Test-Path -LiteralPath $cfgPath) {
+        try {
+            $cfg = Get-Content -LiteralPath $cfgPath -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+            if ($cfg.cache_path) { return $cfg.cache_path }
+        } catch { }
+    }
+    $candidate = Join-Path $ScoopRoot 'cache'
+    if (Test-Path -LiteralPath $candidate) { return $candidate }
+    return $null
+}
+
+function Connect-CacheRootBuckets {
+    # Install and upgrade both run Scoop with $env:SCOOP pointed at the cache
+    # root, and Scoop resolves a manifest from <root>\buckets. Fill that folder
+    # with one junction per real bucket, so the root sees exactly the manifests
+    # the caller's own Scoop does.
+    param([string]$CacheDir)
+    $scoopReal = Get-RealScoopRoot
+    if (-not $CacheDir -or -not $scoopReal) { return }
+    $realBuckets = Join-Path $scoopReal 'buckets'
+    if (-not (Test-Path -LiteralPath $realBuckets)) { return }
+    $toolBuckets = Join-Path $CacheDir 'buckets'
+    New-Item -ItemType Directory -Path $toolBuckets -Force -ErrorAction SilentlyContinue | Out-Null
+    foreach ($dir in @(Get-ChildItem -LiteralPath $realBuckets -Directory -Force -ErrorAction SilentlyContinue)) {
+        $target = Join-Path $toolBuckets $dir.Name
+        if (Test-Path -LiteralPath $target) { continue }
+        New-Item -ItemType Junction -Path $target -Target $dir.FullName -Force -ErrorAction SilentlyContinue | Out-Null
+    }
+}
+
+function Invoke-ScoopInCacheRoot {
+    # Run one Scoop command with $env:SCOOP pointed at a throwaway root and keep
+    # its side effects there: the real "Scoop Apps" folder is moved aside for the
+    # unpack step (and only once the archives are on disk), the user's persistent
+    # environment and the machine PATH are restored afterwards, and shortcuts
+    # written into the real menus are pulled back into the cache.
+    #
+    # Shared by Install-Package (`scoop install`) and Invoke-Upgrade
+    # (`scoop update`): both unpack into a root and both would leak the same
+    # Start Menu / environment changes without this isolation.
+    #
+    # The journal is filled in as the run proceeds, so a caller that does not
+    # reach its success mark can undo the side effects with
+    # Rollback-InstallJournal. Returns the exit code and captured output; never
+    # writes to the pipeline beyond that object.
+    param(
+        [string]$CacheDir,
+        [string[]]$ScoopArgs,
+        $Journal,
+        [string]$PkgSpec,
+        [string]$PkgName,
+        [string]$Arch,
+        [string]$DownloadCache,
+        [string]$ConfigHome,
+        [switch]$Predownload
+    )
+    $result = [PSCustomObject]@{ ExitCode = 1; Output = @(); Downloaded = $false }
+    if (-not $CacheDir -or -not $ScoopArgs -or $ScoopArgs.Count -eq 0) { return $result }
+    if (-not $Journal) {
+        $Journal = New-InstallJournal -CacheDir $CacheDir -CreatedRoot $false -DestDir (Join-Path $CacheDir 'shortcuts')
+    }
+
+    $tmpOut = Join-Path $env:TEMP "scoopx_out_$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
+    $origScoop = $env:SCOOP
+    $origScoopCache = $env:SCOOP_CACHE
+    $origScoopCacheDir = $env:SCOOP_CACHE_DIR
+    $origUserEnv = Get-UserEnvSnapshot
+    $origMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $origConfigHome = $env:XDG_CONFIG_HOME
+    $Journal.ScoopEnv = [PSCustomObject]@{ SCOOP = $origScoop; CACHE = $origScoopCache; CACHE_DIR = $origScoopCacheDir; XDG = $origConfigHome }
+    $Journal.EnvVars = @{}
+    foreach ($k in @((Get-ChildItem Env: | Where-Object { $_.Name -like 'PATH*' -or $_.Name -like '*_PATH' }).Name)) {
+        $Journal.EnvVars[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+    }
+    $Journal.UserEnvBefore = $origUserEnv
+    $Journal.MachinePath = $origMachinePath
+    $Journal.OutputFiles = @($tmpOut, "$tmpOut.err")
+
+    $proc = $null
+    $shortcutBefore = $null
+    $scoopAppsState = $null
+    try {
+        $env:SCOOP = $CacheDir
+        if ($DownloadCache) {
+            New-Item -ItemType Directory -Path $DownloadCache -Force -ErrorAction SilentlyContinue | Out-Null
+            $env:SCOOP_CACHE = $DownloadCache
+            $env:SCOOP_CACHE_DIR = $DownloadCache
+        }
+        # Redirect Scoop's config only when the caller prepared a copy (the
+        # upgrade path, so `scoop update` does not self-update); installs keep
+        # the user's own config as before.
+        if ($ConfigHome) { $env:XDG_CONFIG_HOME = $ConfigHome }
+
+        if ($Predownload) {
+            # Download first. `scoop install` would download, unpack and then
+            # create shortcuts, so moving the Start Menu folder before it
+            # started kept the real folder aside for the whole download - and a
+            # slow mirror or a retry made that window minutes long. Fetching the
+            # archives here means the redirection below only covers the
+            # unpack/install step.
+            $downloadOut = "$tmpOut.dl"
+            $result.Downloaded = Invoke-ScoopDownload -PkgSpec $PkgSpec -PkgName $PkgName -Arch $Arch -OutPath $downloadOut
+            Remove-Item $downloadOut, "$downloadOut.err" -Force -ErrorAction SilentlyContinue
+        }
+
+        $shortcutBefore = Get-ShortcutSnapshot -BackupDir (Join-Path $CacheDir 'shortcuts-backup')
+        $Journal.ShortcutBefore = $shortcutBefore
+
+        # Only touch the user's Start Menu when the bytes are already here. If
+        # the pre-download did not succeed (a manifest type `scoop download`
+        # rejects, a proxy, a retry), the install is left to download on its own
+        # and the real folder is not moved at all: the shortcut
+        # snapshot/rollback pass then takes the new .lnk files out of the real
+        # menus afterwards. A little Start Menu flicker is a much smaller
+        # problem than a folder that is gone while a download runs.
+        if (-not $Predownload -or $result.Downloaded) {
+            $scoopAppsState = Redirect-ScoopAppsFolder -CacheDir $CacheDir
+        } elseif ($VERBOSE) {
+            Write-Host "[verbose] Not moving 'Scoop Apps': the download is not finished yet" -ForegroundColor Yellow
+        }
+        $Journal.ScoopAppsState = $scoopAppsState
+        $proc = Start-Process -FilePath (Get-ShellExe) `
+            -ArgumentList @('-NoProfile', '-Command', ('scoop ' + ($ScoopArgs -join ' '))) `
+            -NoNewWindow -Wait -RedirectStandardOutput $tmpOut -RedirectStandardError "$tmpOut.err" -PassThru
+    } finally {
+        Restore-ScoopAppsFolder -State $scoopAppsState
+        $env:SCOOP = $origScoop
+        $env:SCOOP_CACHE = $origScoopCache
+        $env:SCOOP_CACHE_DIR = $origScoopCacheDir
+        $env:XDG_CONFIG_HOME = $origConfigHome
+
+        $currentMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        if ($currentMachinePath -ne $origMachinePath) {
+            try {
+                [Environment]::SetEnvironmentVariable('Path', $origMachinePath, 'Machine')
+                if ($VERBOSE) { Write-Host "[verbose] Restored machine PATH (scoop modified it)" }
+            } catch {
+                if ($VERBOSE) { Write-Host "[verbose] Could not restore machine PATH: $($_.Exception.Message)" -ForegroundColor Yellow }
+            }
+        }
+        $envRestored = Restore-UserEnvFromSnapshot -Snapshot $origUserEnv
+        if ($envRestored -gt 0 -and $VERBOSE) {
+            Write-Host "[verbose] Restored $envRestored persistent environment value(s)"
+        }
+        if ($null -ne $shortcutBefore) {
+            $affectedShortcuts = Restore-ShortcutsAfterInstall -Before $shortcutBefore -DestDir (Join-Path $CacheDir 'shortcuts')
+            if ($affectedShortcuts -gt 0 -and -not $SILENT) {
+                Write-Host "`r[scoopx] Reverted $affectedShortcuts Start Menu/Desktop shortcut(s).              "
+            }
+        }
+        Remove-Item (Join-Path $CacheDir 'shortcuts-backup') -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $result.Output = @()
+    if (Test-Path -LiteralPath $tmpOut) { $result.Output += @(Get-Content -LiteralPath $tmpOut) }
+    if (Test-Path -LiteralPath "$tmpOut.err") { $result.Output += @(Get-Content -LiteralPath "$tmpOut.err") }
+    Remove-Item $tmpOut, "$tmpOut.err" -Force -ErrorAction SilentlyContinue
+    $result.ExitCode = if ($proc) { $proc.ExitCode } else { 1 }
+    return $result
+}
+
 function Install-Package {
     param(
         [string]$PkgSpec,
@@ -2221,20 +2449,7 @@ function Install-Package {
     }
 
     # Resolve real scoop's download cache dir
-    $realCache = $null
-    if ($scoopReal) {
-        $scoopCfgPath = Join-Path $env:USERPROFILE '.config\scoop\config.json'
-        if (Test-Path $scoopCfgPath) {
-            try {
-                $scoopCfg = Get-Content $scoopCfgPath -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
-                if ($scoopCfg.cache_path) { $realCache = $scoopCfg.cache_path }
-            } catch {}
-        }
-        if (-not $realCache) {
-            $candidateCache = Join-Path $scoopReal 'cache'
-            if (Test-Path $candidateCache) { $realCache = $candidateCache }
-        }
-    }
+    $realCache = Get-RealScoopDownloadCache -ScoopRoot $scoopReal
 
     # Ensure data directories
     New-Item -ItemType Directory -Path (Join-Path $SCOOPX_DATA 'cache') -Force -ErrorAction SilentlyContinue | Out-Null
@@ -2413,17 +2628,7 @@ function Install-Package {
         }
 
         # Junction real buckets (for manifest resolution)
-        $toolBuckets = Join-Path $cacheDir 'buckets'
-        $realBuckets = Join-Path $scoopReal 'buckets'
-        if (Test-Path $realBuckets) {
-            New-Item -ItemType Directory -Path $toolBuckets -Force -ErrorAction SilentlyContinue | Out-Null
-            Get-ChildItem $realBuckets -Directory | ForEach-Object {
-                $t = Join-Path $toolBuckets $_.Name
-                if (-not (Test-Path $t)) {
-                    New-Item -ItemType Junction -Path $t -Target $_.FullName -Force -ErrorAction SilentlyContinue | Out-Null
-                }
-            }
-        }
+        Connect-CacheRootBuckets -CacheDir $cacheDir
 
         # Remove apps junction before scoop install so it installs locally
         if ((Test-Path $cacheApps) -and ((Get-Item $cacheApps).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -2461,96 +2666,14 @@ function Install-Package {
             if ($SCOOP_ARCH) { $scoopArgs += '--arch'; $scoopArgs += $SCOOP_ARCH }
             if ($PkgSpec) { $scoopArgs += $PkgSpec } else { $scoopArgs += $PkgName }
 
-            $tmpOut = Join-Path $env:TEMP "scoopx_out_$([guid]::NewGuid().ToString('N').Substring(0,8)).txt"
-            $origScoop = $env:SCOOP
-            $origScoopCache = $env:SCOOP_CACHE
-            $origScoopCacheDir = $env:SCOOP_CACHE_DIR
-            $origUserEnv = Get-UserEnvSnapshot
-            $origMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-            $cacheJournal.ScoopEnv = [PSCustomObject]@{ SCOOP = $origScoop; CACHE = $origScoopCache; CACHE_DIR = $origScoopCacheDir }
-            $cacheJournal.EnvVars = @{}
-            foreach ($k in @((Get-ChildItem Env: | Where-Object { $_.Name -like 'PATH*' -or $_.Name -like '*_PATH' }).Name)) {
-                $cacheJournal.EnvVars[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
-            }
-            $cacheJournal.UserEnvBefore = $origUserEnv
-            $cacheJournal.MachinePath = $origMachinePath
-            $cacheJournal.OutputFiles = @($tmpOut, "$tmpOut.err")
-            $shortcutBefore = Get-ShortcutSnapshot -BackupDir (Join-Path $cacheDir 'shortcuts-backup')
-            $cacheJournal.ShortcutBefore = $shortcutBefore
-
-            $env:SCOOP = $cacheDir
-            if ($ISOLATED) {
-                $isolatedCache = Join-Path $cacheDir 'cache'
-                New-Item -ItemType Directory -Path $isolatedCache -Force -ErrorAction SilentlyContinue | Out-Null
-                $env:SCOOP_CACHE = $isolatedCache
-                $env:SCOOP_CACHE_DIR = $isolatedCache
-            } else {
-                $downloadCacheDir = if ($realCache) { $realCache } else { Join-Path $SCOOPX_DATA 'cache' }
-                $env:SCOOP_CACHE = $downloadCacheDir
-                $env:SCOOP_CACHE_DIR = $downloadCacheDir
-            }
-
-            $proc = $null
-            $scoopAppsState = $null
-            try {
-                # Download first. `scoop install` would download, unpack and then
-                # create shortcuts, so moving the Start Menu folder before it
-                # started kept the real folder aside for the whole download - and
-                # a slow mirror or a retry made that window minutes long. Fetching
-                # the archives here means the redirection below only covers the
-                # unpack/install step.
-                $downloadOut = "$tmpOut.dl"
-                $downloaded = Invoke-ScoopDownload -PkgSpec $PkgSpec -PkgName $PkgName -Arch $SCOOP_ARCH -OutPath $downloadOut
-                Remove-Item $downloadOut, "$downloadOut.err" -Force -ErrorAction SilentlyContinue
-
-                # Only touch the user's Start Menu when the bytes are already here.
-                # If the pre-download did not succeed (a manifest type `scoop
-                # download` rejects, a proxy, a retry), the install is left to
-                # download on its own and the real folder is not moved at all: the
-                # shortcut snapshot/rollback pass then takes the new .lnk files out
-                # of the real menus afterwards. A little Start Menu flicker is a
-                # much smaller problem than a folder that is gone while a download
-                # runs.
-                if ($downloaded) {
-                    $scoopAppsState = Redirect-ScoopAppsFolder -CacheDir $cacheDir
-                } elseif ($VERBOSE) {
-                    Write-Host "[verbose] Not moving 'Scoop Apps': the download is not finished yet" -ForegroundColor Yellow
-                }
-                $cacheJournal.ScoopAppsState = $scoopAppsState
-                $proc = Start-Process -FilePath (Get-ShellExe) `
-                    -ArgumentList @('-NoProfile', '-Command', ('scoop ' + ($scoopArgs -join ' '))) `
-                    -NoNewWindow -Wait -RedirectStandardOutput $tmpOut -RedirectStandardError "$tmpOut.err" -PassThru
-            } finally {
-                Restore-ScoopAppsFolder -State $scoopAppsState
-                $env:SCOOP = $origScoop
-                $env:SCOOP_CACHE = $origScoopCache
-                $env:SCOOP_CACHE_DIR = $origScoopCacheDir
-
-                $currentMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-                if ($currentMachinePath -ne $origMachinePath) {
-                    try {
-                        [Environment]::SetEnvironmentVariable('Path', $origMachinePath, 'Machine')
-                        if ($VERBOSE) { Write-Host "[verbose] Restored machine PATH (scoop modified it)" }
-                    } catch {
-                        if ($VERBOSE) { Write-Host "[verbose] Could not restore machine PATH: $($_.Exception.Message)" -ForegroundColor Yellow }
-                    }
-                }
-                $envRestored = Restore-UserEnvFromSnapshot -Snapshot $origUserEnv
-                if ($envRestored -gt 0 -and $VERBOSE) {
-                    Write-Host "[verbose] Restored $envRestored persistent environment value(s)"
-                }
-                $affectedShortcuts = Restore-ShortcutsAfterInstall -Before $shortcutBefore -DestDir (Join-Path $cacheDir 'shortcuts')
-                Remove-Item (Join-Path $cacheDir 'shortcuts-backup') -Recurse -Force -ErrorAction SilentlyContinue
-                if ($affectedShortcuts -gt 0 -and -not $SILENT) {
-                    Write-Host "`r[scoopx] Reverted $affectedShortcuts Start Menu/Desktop shortcut(s).              "
-                }
-            }
-
-            $scoopOutput = @()
-            if (Test-Path $tmpOut) { $scoopOutput += Get-Content $tmpOut }
-            if (Test-Path "$tmpOut.err") { $scoopOutput += Get-Content "$tmpOut.err" }
-            Remove-Item $tmpOut, "$tmpOut.err" -Force -ErrorAction SilentlyContinue
-            $LASTEXITCODE = if ($proc) { $proc.ExitCode } else { 1 }
+            # Everything Scoop does to the root happens inside the shared
+            # helper, which also holds the Start Menu/env isolation, so the
+            # upgrade path (`scoop update`) reuses exactly this code.
+            $downloadCacheDir = if ($ISOLATED) { Join-Path $cacheDir 'cache' } else { if ($realCache) { $realCache } else { Join-Path $SCOOPX_DATA 'cache' } }
+            $run = Invoke-ScoopInCacheRoot -CacheDir $cacheDir -ScoopArgs $scoopArgs -Journal $cacheJournal `
+                -PkgSpec $PkgSpec -PkgName $PkgName -Arch $SCOOP_ARCH -DownloadCache $downloadCacheDir -Predownload
+            $scoopOutput = @($run.Output)
+            $LASTEXITCODE = $run.ExitCode
 
             # If scoop says already installed, note that the cached copy comes from real scoop
             $alreadyInstalled = $scoopOutput | Where-Object { $_ -match 'already installed' }
@@ -4578,6 +4701,293 @@ function Invoke-CachePurge {
         Write-Host "Purged $count entries ($([math]::Round($totalSize/1MB,1)) MB freed)"
     }
 }
+
+# ============================================================================
+# Upgrade: move cache roots to the current manifest version
+# ============================================================================
+
+function Set-CacheIndexEntry {
+    # Rewrite one root's row in index.json from the metadata read off the disk.
+    # Needed after an upgrade: the key is a hash of package//arch (deliberately
+    # version-less), so the version only exists in the index and in the root.
+    param([string]$Key, $Meta)
+    if (-not $Key -or -not $Meta) { return }
+    $idxPath = Join-Path $SCOOPX_DATA 'index.json'
+    $idx = $null
+    if (Test-Path -LiteralPath $idxPath) {
+        try { $idx = Get-Content -LiteralPath $idxPath -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $idx = $null }
+    }
+    if (-not $idx) { $idx = [PSCustomObject]@{ version = 1; entries = [PSCustomObject]@{} } }
+    if (-not $idx.entries) { $idx | Add-Member -NotePropertyName entries -NotePropertyValue ([PSCustomObject]@{}) -Force }
+    if (-not $idx.version) { $idx | Add-Member -NotePropertyName version -NotePropertyValue 1 -Force }
+    $entry = [ordered]@{
+        package   = $Meta.Package
+        version   = $Meta.Version
+        arch      = $Meta.Arch
+        installed = $Meta.Installed
+    }
+    if ($Meta.Bucket) { $entry.bucket = $Meta.Bucket }
+    $idx.entries | Add-Member -NotePropertyName $Key -NotePropertyValue $entry -Force
+    $idx | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $idxPath -Encoding UTF8
+}
+
+function Get-CacheRootKeyKind {
+    # Whether a root's key is the version-less one (`scoopx pkg`, the root an
+    # upgrade may replace) or a pinned one (`scoopx pkg@1.2`, `pkg@latest`,
+    # which were asked for exactly that version). The key is a hash, so the only
+    # way to tell is to reproduce it for every architecture the key could use.
+    param([string]$Key, [string]$Package, [string]$Version, [string]$Arch)
+    if (-not $Key -or -not $Package) { return 'unknown' }
+    $arches = @()
+    if ($Arch) { $arches += $Arch }
+    foreach ($a in @('64bit', '32bit', 'arm64', 'unknown')) {
+        if ($arches -notcontains $a) { $arches += $a }
+    }
+    foreach ($a in $arches) {
+        if ((Get-CacheDirHash -Package $Package -PackageVersion $null -Arch $a) -eq $Key) { return 'unpinned' }
+    }
+    if ($Version) {
+        foreach ($a in $arches) {
+            if ((Get-CacheDirHash -Package $Package -PackageVersion $Version -Arch $a) -eq $Key) { return 'pinned' }
+        }
+    }
+    return 'unknown'
+}
+
+function New-ScoopConfigHome {
+    # `scoop update <pkg>` also checks Scoop's own LAST_UPDATE stamp and, when it
+    # is older than three hours, runs a full Scoop self-update plus bucket sync
+    # before touching the app. In a throwaway root that would git-clone Scoop
+    # into `<cache>\apps\scoop` and rewrite the user's config.json. Point Scoop
+    # at a copy of the real config with LAST_UPDATE set to now instead: proxy,
+    # aria2 and every other setting survive, the self-update is skipped, and any
+    # config write lands in the copy.
+    #
+    # Returns a directory to use as XDG_CONFIG_HOME ("<dir>\scoop\config.json"
+    # is what Scoop reads), or $null when no copy could be prepared.
+    $realConfigHome = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE '.config' }
+    $realConfig = Join-Path (Join-Path $realConfigHome 'scoop') 'config.json'
+
+    $temp = Join-Path $env:TEMP "scoopx_cfg_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    $dir = Join-Path $temp 'scoop'
+    try {
+        New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+        $cfg = $null
+        if (Test-Path -LiteralPath $realConfig) {
+            try { $cfg = Get-Content -LiteralPath $realConfig -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $cfg = $null }
+        }
+        if (-not $cfg) { $cfg = [PSCustomObject]@{} }
+        $cfg | Add-Member -NotePropertyName last_update -NotePropertyValue ((Get-Date).ToString('o')) -Force
+        $cfg | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $dir 'config.json') -Encoding UTF8
+        if ($VERBOSE) { Write-Host "[verbose] Scoop config redirected to $temp (LAST_UPDATE=now, no self-update)" }
+        return $temp
+    } catch {
+        if ($VERBOSE) { Write-Host "[verbose] Could not prepare a throwaway Scoop config: $($_.Exception.Message)" -ForegroundColor Yellow }
+        try { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+        return $null
+    }
+}
+
+function Invoke-Upgrade {
+    # `scoopx upgrade [package...]`: move cached packages to the version their
+    # bucket manifest now names, by running Scoop's own `scoop update <package>`
+    # inside the cache root. Scoop's download, unpack, current-junction, shim and
+    # manifest-env logic is reused - not reimplemented - and
+    # Invoke-ScoopInCacheRoot keeps the run's Start Menu/env side effects out of
+    # the real system exactly like an install.
+    #
+    # Without a package every root is considered; only version-less roots are
+    # upgraded, because `pkg@1.2` / `pkg@latest` were asked for a version.
+    # Returns the process exit code (0 = nothing failed).
+    param([string[]]$Packages, [bool]$DryRun)
+
+    $scoopReal = Get-RealScoopRoot
+    if (-not $scoopReal) {
+        Write-Host "ERROR: scoop not found. Install: https://scoop.sh"
+        return 1
+    }
+
+    # `main/7zip` and `7zip@1.2` are accepted as names; the package is what
+    # identifies a root, the version part only documents the intent.
+    $names = @()
+    foreach ($p in @($Packages)) {
+        if (-not $p -or $p -like '-*') { continue }
+        $parsed = Get-PackageSpec -Spec $p
+        if ($parsed.Name) { $names += $parsed.Name }
+    }
+
+    $entries = @(Get-CacheEntries)
+    if ($entries.Count -eq 0) { Write-Host "No cache found."; return 0 }
+
+    $targets = @()
+    $unmatched = @()
+    foreach ($name in $names) {
+        if (-not @($entries | Where-Object { $_.Package -and ($_.Package -ieq $name) }).Count) { $unmatched += $name }
+    }
+    foreach ($en in $entries) {
+        if (-not $en.Package) { continue }
+        if ($names.Count -gt 0 -and -not @($names | Where-Object { $_ -ieq $en.Package }).Count) { continue }
+        $exists = Test-Path -LiteralPath $en.Path
+        $meta = if ($exists) { Get-CacheRootMetadata -Root $en.Path -Package $en.Package } else { $null }
+        $current = if ($meta -and $meta.Version) { $meta.Version } else { $en.Version }
+        $arch = if ($meta -and $meta.Arch) { $meta.Arch } else { $en.Arch }
+        $targets += [PSCustomObject]@{
+            Package = $en.Package
+            Key     = $en.Key
+            Root    = $en.Path
+            Version = $current
+            Arch    = $arch
+            Kind    = (Get-CacheRootKeyKind -Key $en.Key -Package $en.Package -Version $current -Arch $arch)
+            Exists  = $exists
+        }
+    }
+
+    $failed = $unmatched.Count + @($targets | Where-Object { -not $_.Exists }).Count
+    foreach ($name in $unmatched) { Write-Host "  $name : not in the scoopx cache" -ForegroundColor Red }
+    if ($names.Count -gt 0 -and $targets.Count -eq 0) {
+        Write-Host "Nothing to upgrade."
+        return 1
+    }
+
+    $downloadCache = Get-RealScoopDownloadCache -ScoopRoot $scoopReal
+    if (-not $downloadCache) { $downloadCache = Join-Path $SCOOPX_DATA 'cache' }
+    # One throwaway config copy for the whole run: it stops `scoop update` from
+    # self-updating Scoop / syncing buckets and keeps the user's config.json
+    # untouched.
+    $configHome = $null
+    if (-not $DryRun) { $configHome = New-ScoopConfigHome }
+    $upgraded = 0; $current = 0; $skipped = 0
+
+    $null = Enter-ScoopxLock
+    try {
+        Repair-ScoopAppsFolder -Folder (Get-ScoopAppsFolder)
+
+        foreach ($t in $targets) {
+            if (-not $t.Exists) {
+                Write-Host "  $($t.Package) : cache root missing (run 'scoopx cache verify --fix')" -ForegroundColor Red
+                continue
+            }
+            $pkgDir = Join-Path (Join-Path $t.Root 'apps') $t.Package
+            # An old scoopx junctioned `apps\` into the real Scoop; running
+            # `scoop update` through it would modify the real installation
+            # instead of the cache. Never touch such a root.
+            $appsItem = Get-Item -LiteralPath (Join-Path $t.Root 'apps') -Force -ErrorAction SilentlyContinue
+            if ($appsItem -and ($appsItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $msg = "apps\ is a junction into the real Scoop - re-cache it before upgrading"
+                if ($names.Count -gt 0) { Write-Host "  $($t.Package) : $msg" -ForegroundColor Red; $failed++ }
+                else { $skipped++; if ($VERBOSE) { Write-Host "  $($t.Package) : $msg" -ForegroundColor Yellow } }
+                continue
+            }
+            if (-not (Test-PackageInstalled -PkgDir $pkgDir)) {
+                # Failed-install residue: `scoop update` has no version to
+                # replace here, so it is not an upgrade candidate.
+                $msg = "incomplete cache root - re-cache it with 'scoopx --from $($t.Package) <bin>'"
+                if ($names.Count -gt 0) { Write-Host "  $($t.Package) : $msg" -ForegroundColor Red; $failed++ }
+                else { $skipped++; if ($VERBOSE) { Write-Host "  $($t.Package) : $msg" -ForegroundColor Yellow } }
+                continue
+            }
+            if ($t.Kind -ne 'unpinned') {
+                $why = if ($t.Kind -eq 'pinned') { 'pinned version, left alone' } else { 'cache key does not track the latest version, left alone' }
+                if ($VERBOSE -or $names.Count -gt 0) { Write-Host "  $($t.Package) $($t.Version) : $why" -ForegroundColor Yellow }
+                $skipped++
+                continue
+            }
+
+            $manifest = Get-PackageManifest -PkgName $t.Package -CacheDir $t.Root
+            if (-not $manifest -or -not $manifest.version) {
+                # Roots cached from a manifest URL or a local app.json have no
+                # bucket entry (and nothing to compare against); only a named
+                # package is reported as an error.
+                $msg = "no manifest in your buckets (run 'scoop update'?)"
+                if ($names.Count -gt 0) { Write-Host "  $($t.Package) : $msg" -ForegroundColor Red; $failed++ }
+                else { $skipped++; if ($VERBOSE) { Write-Host "  $($t.Package) : $msg" -ForegroundColor Yellow } }
+                continue
+            }
+            $latest = [string]$manifest.version
+            if ($latest -eq [string]$t.Version) {
+                if ($VERBOSE -or $names.Count -gt 0) { Write-Host "  $($t.Package) $($t.Version) : already current" }
+                $current++
+                continue
+            }
+            if ($DryRun) {
+                Write-Host "  $($t.Package) : would upgrade $($t.Version) -> $latest"
+                $upgraded++
+                continue
+            }
+
+            if (-not $SILENT) { Write-Host "`r[scoopx] Upgrading $($t.Package) $($t.Version) -> $latest...                    " }
+            # `scoop update` resolves the manifest from <root>\buckets, which a
+            # root adopted from drift or copied from the real Scoop may miss.
+            Connect-CacheRootBuckets -CacheDir $t.Root
+            $journal = New-InstallJournal -CacheDir $t.Root -CreatedRoot $false -DestDir (Join-Path $t.Root 'shortcuts')
+            $run = $null
+            try {
+                $run = Invoke-ScoopInCacheRoot -CacheDir $t.Root -ScoopArgs @('update', $t.Package) -Journal $journal `
+                    -PkgName $t.Package -Arch $t.Arch -DownloadCache $downloadCache -ConfigHome $configHome -Predownload
+            } catch {
+                Rollback-InstallJournal -Journal $journal
+                Write-Host "  $($t.Package) : upgrade failed: $($_.Exception.Message)" -ForegroundColor Red
+                $failed++
+                continue
+            }
+            if (-not $run -or $run.ExitCode -ne 0) {
+                # The same rollback as a failed install: the new shortcuts leave
+                # the real menus, the previous env/PATH comes back, temp files
+                # go. The files Scoop already unpacked under the old root stay -
+                # the root pre-existed, so it is never deleted here.
+                Rollback-InstallJournal -Journal $journal
+                Write-Host "  $($t.Package) : scoop update failed" -ForegroundColor Red
+                foreach ($line in @($run.Output)) { if ($line) { Write-Host "    $line" } }
+                $failed++
+                continue
+            }
+            if (@($run.Output | Where-Object { $_ -match 'Running process detected' }).Count -gt 0) {
+                # Scoop refuses to touch an app that is running (it is - the run
+                # in the cache may be detached); nothing was changed.
+                Write-Host "  $($t.Package) : in use by a running process, skipped" -ForegroundColor Yellow
+                $failed++
+                continue
+            }
+
+            # The version changed, the key did not: refresh the index row from
+            # the disk (which now follows the new `current` junction).
+            $after = Get-CacheRootMetadata -Root $t.Root -Package $t.Package
+            Set-CacheIndexEntry -Key $t.Key -Meta $after
+
+            # A new version may change the manifest's env_add; Run-WithEnv
+            # replays it from this file, so it is refreshed (or dropped when the
+            # new manifest no longer declares one).
+            $envAddPath = Join-Path $t.Root 'env_add.json'
+            if ($manifest.env_add) {
+                $envAdd = @{}
+                foreach ($prop in $manifest.env_add.PSObject.Properties) { $envAdd[$prop.Name] = $prop.Value }
+                $envAdd | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $envAddPath -Encoding UTF8
+            } else {
+                Remove-Item -LiteralPath $envAddPath -Force -ErrorAction SilentlyContinue
+            }
+            $now = if ($after -and $after.Version) { [string]$after.Version } else { $latest }
+            if ($now -eq [string]$t.Version) {
+                Write-Host "  $($t.Package) $now : already current (scoop changed nothing)"
+                $current++
+            } else {
+                Write-Host "  $($t.Package) : $($t.Version) -> $now" -ForegroundColor Green
+                $upgraded++
+            }
+        }
+    } finally {
+        Exit-ScoopxLock
+        if ($configHome) { Remove-Item -LiteralPath $configHome -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
+    Write-Host ""
+    if ($DryRun) {
+        Write-Host ("Dry run: {0} would be upgraded, {1} already current, {2} skipped, {3} failed" -f $upgraded, $current, $skipped, $failed)
+        return $(if ($failed -gt 0) { 1 } else { 0 })
+    }
+    Write-Host ("Upgrade: {0} upgraded, {1} already current, {2} skipped, {3} failed" -f $upgraded, $current, $skipped, $failed)
+    return $(if ($failed -gt 0) { 1 } else { 0 })
+}
+
 # ============================================================================
 # Main entry point
 # ============================================================================
@@ -4660,6 +5070,7 @@ while ($i -lt $allArgs.Count) {
         continue
     }
     if ($arg -eq 'repair') { $SUBCOMMAND = 'repair'; $i++; continue }
+    if ($arg -eq 'upgrade') { $SUBCOMMAND = 'upgrade'; $i++; continue }
     if ($arg -eq '--silent' -or $arg -eq '-q') { $SILENT = $true; $i++; continue }
     # --async is the honest name for "don't wait": it is about scoopx's
     # behaviour, not about the target being a GUI program. --gui stays as an
@@ -4793,6 +5204,16 @@ switch ($SUBCOMMAND) {
     'binpath'  { Invoke-BinPath; exit $LASTEXITCODE }
     'links'    { Invoke-Links -Mode $SUBCOMMAND_ARG -DryRun $DRY_RUN; exit $LASTEXITCODE }
     'repair'   { Invoke-Repair -AsJson $JSON_OUT; exit $LASTEXITCODE }
+    'upgrade'  {
+        # Positionals after `upgrade` are package names: the first lands in
+        # $BIN (subcommands keep parsing options after it), the rest in
+        # $BIN_ARGS. No name means every cached package.
+        $targets = @()
+        if ($BIN) { $targets += $BIN }
+        if ($BIN_ARGS) { $targets += @($BIN_ARGS) }
+        $code = Invoke-Upgrade -Packages $targets -DryRun $DRY_RUN
+        exit $(if ($null -ne $code) { [int]$code } else { 0 })
+    }
     'hasbin'   { Invoke-HasBin; exit $LASTEXITCODE }
 }
 

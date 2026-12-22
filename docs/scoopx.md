@@ -247,6 +247,7 @@ folder. So all of it serialises on one named mutex,
 | Operation | Locked |
 |---|---|
 | `Install-Package` (snapshot, redirect, scoop install, restore, index write) | yes, first thing after parsing |
+| `upgrade` (same isolation, plus `scoop update` and the index write) | yes, for the whole run |
 | `cache purge` (single package and whole cache) | yes |
 | `cache verify --fix` | yes |
 | `links fix` (not `check`, and not `--dry-run`) | yes |
@@ -361,6 +362,42 @@ files (an empty `current` left by a failed install is residue, not a hit).
 - The cache key lower-cases the package name, so `scoopx Aria2` and `scoopx aria2`
   share one root (`cache verify` collapses roots made before that fix).
 
+### 2.6 Upgrading a cache root
+
+`scoopx upgrade` does not reimplement an upgrade. It compares the version in the
+root's `current` junction with the version in the bucket manifest and, when they
+differ, runs **Scoop's own `scoop update <pkg>`** with `$env:SCOOP` pointed at
+the cache root. Scoop's download, unpack, `current` junction, shims, installer
+handling and manifest-driven `env_*` all run exactly as they do for an installed
+app.
+
+The isolation is the same one an install uses, and it is literally the same
+function: `Invoke-ScoopInCacheRoot` runs either `scoop install` or
+`scoop update`, pre-downloads the archive with `scoop download` before the real
+`Scoop Apps` folder is moved aside, snapshots and reverts Start Menu/Desktop
+shortcuts, restores `HKCU\Environment` and machine `PATH`, and fills the install
+journal so a failed upgrade rolls those side effects back. A failed upgrade never
+deletes the root itself (it pre-existed); the files Scoop already unpacked stay.
+
+`scoop update <pkg>` also checks Scoop's own `LAST_UPDATE` stamp and, when it is
+older than three hours, self-updates Scoop and syncs every bucket before touching
+the app. In a throwaway root that would git-clone Scoop into `cache\<hash>\apps`
+and rewrite the user's `config.json`. `Invoke-Upgrade` therefore points
+`XDG_CONFIG_HOME` at a copy of `%USERPROFILE%\.config\scoop\config.json` whose
+`last_update` is set to now: proxy/aria2/every other setting is preserved, the
+self-update and bucket sync are skipped, and anything Scoop writes to its config
+lands in the copy (deleted afterwards), never in the real file.
+
+| Decision | Rule |
+|---|---|
+| Which roots | Only version-less keys (`sha256(pkg//arch)`): a root created by `scoopx gh@2.7.0` or `gh@latest` was asked for that version and is reported, not upgraded. |
+| Which packages | Named packages only, or every cached root when no name is given. `cache`/`bucket` spellings (`main/7zip`, `7zip@2.0`) are accepted as names. |
+| Is it newer? | `latest -eq installed` → reported current, with no Scoop call at all. Anything else is handed to `scoop update`, which makes the real decision (it also skips a version it considers not newer). |
+| Where the version comes from | The bucket manifest your Scoop uses (`Get-PackageManifest`), not a network query. Buckets are **not** refreshed: run `scoop update` first when a package looks current although the bucket moved on. |
+| Index | The key is version-less on purpose, so after the upgrade `index.json` is rewritten from the disk (`Set-CacheIndexEntry`). `Get-CacheRootMetadata` reads the version from `current`, so a root holding both the old and new version directory reports the new one. |
+| Shortcuts | The new `.lnk` files land in the root's `shortcuts` store, like an install. If Scoop removed the old version directory, a stored link can go `dead`; `scoopx links fix` relocates it. |
+| Dependencies | Only the named package is updated. A reused dependency (`--deps real`/`scoopx`) follows your real Scoop; a private copy (`--deps none`) is left as it is. |
+
 ---
 
 ## 3. Usage
@@ -384,6 +421,7 @@ files (an empty `current` left by a failed install is residue, not a hit).
 | `scoopx cache find <name> [--json]` | Which cached package provides this bin/shim/shortcut. |
 | `scoopx cache purge [pkg]` | Remove all cached packages, or one package (matched in the index and on disk). |
 | `scoopx cache verify [--fix]` | Validate cache roots against the disk; `--fix` removes broken roots and re-indexes usable ones. |
+| `scoopx upgrade [pkg...] [--dry-run]` | Upgrade cached packages in place with Scoop's own `scoop update` (see 2.6). Without a package every root is checked. |
 | `scoopx help [command] [action]` | Help for one command or one cache action; same as `scoopx <command> --help`. |
 
 ### 3.2 Options
@@ -415,7 +453,7 @@ the first positional is known, the rest of the line belongs to the program.
 | `--size` | With `cache export`: add a per-root `size`. |
 | `--compress` | With `cache export`: single-line JSON. |
 | `--fix` | With `cache verify`: remove broken roots and re-index usable ones; with `links`: rewrite/relocate broken links. |
-| `--dry-run` | With `links fix`: show the plan without changing anything. |
+| `--dry-run` | With `links fix` or `upgrade`: show the plan without changing anything. |
 | `--system` | With `links`: include the real Start Menu and Desktop in the scan. |
 | `-h`, `--help` | Help. |
 
@@ -472,6 +510,11 @@ scoopx cache --json | ConvertFrom-Json | Select-Object package, version, size
 scoopx cache
 scoopx cache verify --fix
 scoopx cache purge 7zip
+
+# Upgrade cached packages (all, or the ones named)
+scoopx upgrade --dry-run
+scoopx upgrade
+scoopx upgrade 7zip aria2
 ```
 
 ### 3.6 Exit codes
@@ -479,7 +522,7 @@ scoopx cache purge 7zip
 | Code | Meaning |
 |---|---|
 | `0` | Success; for `hasbin`: found; for `binpath`: path printed; for `links check`: nothing wrong. For a detached (GUI) launch: the program was started, scoopx no longer waits, so the program's exit code is not available. |
-| `1` | Failure; for `hasbin`: not found/missing package; for `binpath`: package/bin not found; for `links`: links need attention or could not be fixed. |
+| `1` | Failure; for `hasbin`: not found/missing package; for `binpath`: package/bin not found; for `links`: links need attention or could not be fixed; for `upgrade`: a package failed, is not cached, or has no manifest in the buckets. |
 | other | The exit code of the binary that was run. |
 
 ### 3.7 The console window: GUI vs console, and `--async` / `--wait`

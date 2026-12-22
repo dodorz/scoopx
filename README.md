@@ -20,6 +20,7 @@ scoopx mdcat@2.7.0 README.md
 - **GUI programs don't hold the console** — the target's PE subsystem decides: a GUI program is started detached, so the console closes with `scoopx` instead of staying for its whole lifetime, while a console program is run and waited for. `--async` / `--wait` override that.
 - **Inspection helpers** — `shortcut`, `binpath`, `listbin` and `hasbin` let you discover binaries and use them from scripts.
 - **Cache maintenance** — `cache [list]`, `cache purge`, `cache verify [--fix]`.
+- **In-place upgrades** — `upgrade [pkg...]` moves cached packages to the version their bucket manifest now names, using Scoop's own `scoop update` inside the cache root. No package means every cached package; `--dry-run` shows the plan first.
 - **Safe under failures and concurrency** — a failed install is rolled back (shortcuts, env vars, `PATH` and a cache root it created), and the writes that touch shared state serialise on one lock.
 - **Single file** — one `.bat` with embedded PowerShell (plus an optional `scoopx.vbs` for launches without a console window), no dependencies, no install step.
 
@@ -76,6 +77,7 @@ scoopx repair [--json]
 scoopx listbin <package> [--json]
 scoopx hasbin [--from <package>] [binary]
 scoopx cache [list|export|find|purge|verify] [package]
+scoopx upgrade [package...] [--dry-run]
 scoopx --version
 
 # windowless entry point (Explorer, Win+R, shortcuts)
@@ -102,6 +104,7 @@ wscript.exe scoopx.vbs <bin> [args...]
 | `cache purge` | Remove the whole cache. |
 | `cache purge <pkg>` | Remove one package from the cache (matched in the index or on disk). |
 | `cache verify [--fix]` | Check cache integrity; `--fix` removes broken roots and re-indexes usable ones. |
+| `upgrade [pkg...] [--dry-run]` | Move cached packages to the latest manifest version with Scoop's own `scoop update`, inside the cache root. Without a package every cached package is checked; pinned roots (`pkg@1.2`) are left alone. |
 | `help [command] [action]` | Help for one command, or for one cache action (`help cache verify`). `scoopx <command> --help` does the same. |
 
 ### Options
@@ -128,7 +131,7 @@ wscript.exe scoopx.vbs <bin> [args...]
 | `--size` | With `cache export`: add a per-root `size` (off by default). |
 | `--compress` | With `cache export`: emit a single line. |
 | `--fix` | With `cache verify`: delete broken entries; with `links`: rewrite broken links. |
-| `--dry-run` | With `links fix`: show what would change, modify nothing. |
+| `--dry-run` | With `links fix` or `upgrade`: show what would change, modify nothing. |
 | `--system` | With `links`: also scan the real Start Menu and Desktop. |
 | `--help`, `-h` | Show help. |
 
