@@ -247,7 +247,7 @@ folder. So all of it serialises on one named mutex,
 | Operation | Locked |
 |---|---|
 | `Install-Package` (snapshot, redirect, scoop install, restore, index write) | yes, first thing after parsing |
-| `upgrade` (same isolation, plus `scoop update` and the index write) | yes, for the whole run |
+| `upgrade` (same isolation, plus `scoop update` and the index write) | yes, for the whole run, including every parallel worker |
 | `cache purge` (single package and whole cache) | yes |
 | `cache verify --fix` | yes |
 | `links fix` (not `check`, and not `--dry-run`) | yes |
@@ -371,13 +371,15 @@ the cache root. Scoop's download, unpack, `current` junction, shims, installer
 handling and manifest-driven `env_*` all run exactly as they do for an installed
 app.
 
-The isolation is the same one an install uses, and it is literally the same
-function: `Invoke-ScoopInCacheRoot` runs either `scoop install` or
-`scoop update`, pre-downloads the archive with `scoop download` before the real
-`Scoop Apps` folder is moved aside, snapshots and reverts Start Menu/Desktop
-shortcuts, restores `HKCU\Environment` and machine `PATH`, and fills the install
-journal so a failed upgrade rolls those side effects back. A failed upgrade never
-deletes the root itself (it pre-existed); the files Scoop already unpacked stay.
+Run one at a time (`--jobs 1`), the isolation is the same one an install uses,
+and it is literally the same function: `Invoke-ScoopInCacheRoot` runs either
+`scoop install` or `scoop update`, pre-downloads the archive with
+`scoop download` before the real `Scoop Apps` folder is moved aside, snapshots
+and reverts Start Menu/Desktop shortcuts, restores `HKCU\Environment` and
+machine `PATH`, and fills the install journal so a failed upgrade rolls those
+side effects back. A failed upgrade never deletes the root itself (it
+pre-existed); the files Scoop already unpacked stay. A parallel batch does the
+shared part once for the whole run instead (below).
 
 `scoop update <pkg>` also checks Scoop's own `LAST_UPDATE` stamp and, when it is
 older than three hours, self-updates Scoop and syncs every bucket before touching
@@ -387,6 +389,23 @@ and rewrite the user's `config.json`. `Invoke-Upgrade` therefore points
 `last_update` is set to now: proxy/aria2/every other setting is preserved, the
 self-update and bucket sync are skipped, and anything Scoop writes to its config
 lands in the copy (deleted afterwards), never in the real file.
+
+#### Parallel batches (`--jobs`)
+
+A batch of more than one package runs up to `--jobs` (default 4) `scoop update`
+processes at once; Scoop's own per-app update is serial, so the concurrency is
+scoopx's. `--jobs 0` means one worker per CPU (capped at 8), and a batch is never
+wider than the number of packages - a single package therefore always uses the
+per-package path above.
+
+| Concern | How the batch handles it |
+|---|---|
+| Per-root environment | Each child builds its own process environment (`SCOOP`, `SCOOP_CACHE`, `SCOOP_CACHE_DIR`, `XDG_CONFIG_HOME`) in its `-Command` text (`Start-ScoopUpdateWorker`); the parent's environment is never repointed. |
+| `HKCU\Environment`, machine `PATH` | Snapshotted once before the first child, restored once after the last (`Invoke-UpgradeParallel`). Concurrent `env_set` / `env_add_path` writes are wiped by the restore. |
+| Shortcuts | The real `Scoop Apps` folder is **not** moved aside for a parallel batch - with several Scoop processes writing at once it would have to stay hidden for the whole run. Instead the menus are snapshotted first, and afterwards (`Restore-BatchShortcuts`) a new `.lnk` is routed by its target into the `shortcuts` store of the cache root it points at, a pre-existing link that was overwritten is restored from the backup, and a link that points nowhere in the cache is removed. |
+| One failure | Reported (plus Scoop's output) and counted; the other workers finish and the batch still restores the shared state. A running process (`Running process detected`) is a skip. |
+| `--jobs 1` | Falls back to the per-package path: each root gets its own Start Menu redirect and its own install journal, exactly like an install. |
+| Caveat | Two installers that use the same fixed temp path can collide when run simultaneously; `--jobs 1` avoids that, at the cost of speed. |
 
 | Decision | Rule |
 |---|---|
@@ -421,7 +440,7 @@ lands in the copy (deleted afterwards), never in the real file.
 | `scoopx cache find <name> [--json]` | Which cached package provides this bin/shim/shortcut. |
 | `scoopx cache purge [pkg]` | Remove all cached packages, or one package (matched in the index and on disk). |
 | `scoopx cache verify [--fix]` | Validate cache roots against the disk; `--fix` removes broken roots and re-indexes usable ones. |
-| `scoopx upgrade [pkg...] [--dry-run]` | Upgrade cached packages in place with Scoop's own `scoop update` (see 2.6). Without a package every root is checked. |
+| `scoopx upgrade [pkg...] [--jobs N] [--dry-run]` | Upgrade cached packages in place with Scoop's own `scoop update` (see 2.6). Without a package every root is checked; up to `--jobs` upgrades run at once. |
 | `scoopx help [command] [action]` | Help for one command or one cache action; same as `scoopx <command> --help`. |
 
 ### 3.2 Options
@@ -454,6 +473,7 @@ the first positional is known, the rest of the line belongs to the program.
 | `--compress` | With `cache export`: single-line JSON. |
 | `--fix` | With `cache verify`: remove broken roots and re-index usable ones; with `links`: rewrite/relocate broken links. |
 | `--dry-run` | With `links fix` or `upgrade`: show the plan without changing anything. |
+| `--jobs N`, `-j N` | With `upgrade`: how many `scoop update` runs at once. Default 4; `0` = one per CPU (capped at 8); `1` = one at a time with per-package isolation. |
 | `--system` | With `links`: include the real Start Menu and Desktop in the scan. |
 | `-h`, `--help` | Help. |
 
@@ -515,6 +535,8 @@ scoopx cache purge 7zip
 scoopx upgrade --dry-run
 scoopx upgrade
 scoopx upgrade 7zip aria2
+scoopx upgrade --jobs 8          # 8 updates at once
+scoopx upgrade --jobs 1          # per-package isolation, one at a time
 ```
 
 ### 3.6 Exit codes
@@ -619,3 +641,6 @@ Limits, all by design because the console is invisible:
   the running image itself is protected by Windows, its data files are not.
 - `scoop install` runs in a child process, so a package that needs an
   interactive console prompt during install will stall.
+- `scoopx upgrade` runs several installers at once when `--jobs` is above 1;
+  two installers that use the same fixed temp path can collide. Use
+  `--jobs 1` when that happens.

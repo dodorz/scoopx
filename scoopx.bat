@@ -30,7 +30,7 @@ $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 # says otherwise. It is read by the helpers below at call time, so the option
 # parser can still reassign it before anything touches the cache.
 $SCOOPX_DATA = if ($env:SCOOPX_DATA) { $env:SCOOPX_DATA } else { Join-Path $env:LOCALAPPDATA 'scoopx' }
-$VERSION = '1.12.0'
+$VERSION = '1.13.0'
 $script:SCOOPX_LOCK_DEPTH = 0
 $script:SCOOPX_LOCK_HELD = 0
 
@@ -145,7 +145,7 @@ function Show-Help {
                 Write-Host "(the .lnk extension is optional), e.g. 'scoopx --from 7zip 7zfm'."
             }
             'upgrade' {
-                Write-Host "Usage: scoopx upgrade [package...] [--dry-run]"
+                Write-Host "Usage: scoopx upgrade [package...] [--jobs N] [--dry-run]"
                 Write-Host ""
                 Write-Host "Moves cached packages to the version their bucket manifest now"
                 Write-Host "names, by running Scoop's own 'scoop update <package>' inside the"
@@ -170,9 +170,20 @@ function Show-Help {
                 Write-Host "directory Scoop removed."
                 Write-Host ""
                 Write-Host "Options:"
+                Write-Host "  --jobs N, -j N  How many `scoop update` runs at once (default 4)."
+                Write-Host "                  0 = one per CPU (capped at 8); 1 = one at a time, each"
+                Write-Host "                  with its own Start Menu redirect and rollback"
                 Write-Host "  --dry-run   Show the plan, change nothing"
                 Write-Host "  --silent    Suppress progress output"
                 Write-Host "  --verbose   Show the decisions (manifest version, pinned, ...)"
+                Write-Host ""
+                Write-Host "Parallel upgrades run several `scoop update` processes at once. The"
+                Write-Host "shell state is snapshotted once for the batch: the user's"
+                Write-Host "environment and machine PATH are restored afterwards, and the"
+                Write-Host "shortcuts the runs leave in the real menus are moved into the"
+                Write-Host "store of the cache root they point at. With --jobs 1 the"
+                Write-Host "per-package isolation of an install is used instead (the real"
+                Write-Host "'Scoop Apps' folder is moved aside per package)."
                 Write-Host ""
                 Write-Host "Exit codes: 0 = upgraded / already current, 1 = a package failed,"
                 Write-Host "is not cached, or has no manifest in the buckets."
@@ -450,7 +461,7 @@ function Show-Help {
     Write-Host "       scoopx hasbin [--from <package>] [binary]"
     Write-Host "       scoopx cache [list|export|find|purge|verify] [package]"
     Write-Host "       scoopx cache export [--json] [--size]"
-    Write-Host "       scoopx upgrade [package...] [--dry-run]"
+    Write-Host "       scoopx upgrade [package...] [--jobs N] [--dry-run]"
     Write-Host ""
     Write-Host "Commands:"
     Write-Host "  <bin> [args...]               Run bin (system or package)"
@@ -473,6 +484,7 @@ function Show-Help {
     Write-Host "  cache verify [--fix]          Diff the roots on disk against index.json;"
     Write-Host "                                --fix removes broken roots and re-indexes usable ones"
     Write-Host "  upgrade [pkg...]              Upgrade cached packages in place (all when omitted)"
+    Write-Host "                                --jobs N sets how many run at once (default 4)"
     Write-Host "  help [command]                Help for a command, or for one cache action"
     Write-Host "                                (e.g. 'scoopx help cache verify')"
     Write-Host ""
@@ -529,6 +541,8 @@ function Show-Help {
     Write-Host "  --no-size              Cache list: skip the recursive size walk"
     Write-Host "  --size                 Cache export: include a per-root size"
     Write-Host "  --compress             Cache export: single-line JSON"
+    Write-Host "  --jobs N, -j N         Upgrade: how many scoop update runs at once (default 4,"
+    Write-Host "                         0 = one per CPU, 1 = one at a time)"
     Write-Host ""
     Write-Host "Help:"
     Write-Host "  scoopx help <command>        Document a command: install, upgrade, shortcut,"
@@ -2102,22 +2116,7 @@ function Restore-ShortcutsAfterInstall {
         }
     }
 
-    # Drop the now-empty folders scoop leaves behind in "Start Menu\Programs\Scoop Apps".
-    foreach ($name in @('StartMenu', 'CommonStartMenu')) {
-        try {
-            $root = [Environment]::GetFolderPath($name)
-            if (-not $root) { continue }
-            $scoopApps = Join-Path (Join-Path $root 'Programs') 'Scoop Apps'
-            if (-not (Test-Path $scoopApps)) { continue }
-            for ($i = 0; $i -lt 5; $i++) {
-                $empty = @(Get-ChildItem $scoopApps -Recurse -Directory -Force -ErrorAction SilentlyContinue |
-                    Sort-Object { $_.FullName.Length } -Descending |
-                    Where-Object { -not (Get-ChildItem $_.FullName -Force -ErrorAction SilentlyContinue) })
-                if ($empty.Count -eq 0) { break }
-                foreach ($d in $empty) { Remove-Item -LiteralPath $d.FullName -Force -Recurse -ErrorAction SilentlyContinue }
-            }
-        } catch {}
-    }
+    Remove-EmptyScoopAppsFolders
 
     return $affected
 }
@@ -4788,6 +4787,323 @@ function New-ScoopConfigHome {
     }
 }
 
+function ConvertTo-PsSingleQuoted {
+    # A value as a PowerShell single-quoted literal, for building the -Command
+    # text a parallel worker runs. Single quotes only: Start-Process quotes the
+    # whole -Command argument, so double quotes inside it would be mangled.
+    param([string]$Value)
+    if ($null -eq $Value) { return "''" }
+    return "'" + ([string]$Value).Replace("'", "''") + "'"
+}
+
+function Report-UpgradeFailure {
+    param($Target, [string]$Message, [array]$Output)
+    if ($Message) {
+        Write-Host "  $($Target.Package) : upgrade failed: $Message" -ForegroundColor Red
+        return
+    }
+    Write-Host "  $($Target.Package) : scoop update failed" -ForegroundColor Red
+    foreach ($line in @($Output)) { if ($line) { Write-Host "    $line" } }
+}
+
+function Report-UpgradeInUse {
+    param($Target)
+    # Scoop refuses to touch an app that is running (a detached scoopx run may
+    # still hold it); nothing was changed.
+    Write-Host "  $($Target.Package) : in use by a running process, skipped" -ForegroundColor Yellow
+}
+
+function Complete-UpgradeTarget {
+    # After a successful `scoop update`: refresh index.json and env_add.json from
+    # the new install, and report what happened. Returns 'upgraded' or 'current'.
+    param($Target, $Manifest)
+    $after = Get-CacheRootMetadata -Root $Target.Root -Package $Target.Package
+    Set-CacheIndexEntry -Key $Target.Key -Meta $after
+
+    # A new version may change the manifest's env_add; Run-WithEnv replays it
+    # from this file, so it is refreshed (or dropped when the new manifest no
+    # longer declares one).
+    $envAddPath = Join-Path $Target.Root 'env_add.json'
+    if ($Manifest.env_add) {
+        $envAdd = @{}
+        foreach ($prop in $Manifest.env_add.PSObject.Properties) { $envAdd[$prop.Name] = $prop.Value }
+        $envAdd | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $envAddPath -Encoding UTF8
+    } else {
+        Remove-Item -LiteralPath $envAddPath -Force -ErrorAction SilentlyContinue
+    }
+
+    $now = if ($after -and $after.Version) { [string]$after.Version } else { [string]$Manifest.version }
+    if ($now -eq [string]$Target.Version) {
+        Write-Host "  $($Target.Package) $now : already current (scoop changed nothing)"
+        return 'current'
+    }
+    Write-Host "  $($Target.Package) : $($Target.Version) -> $now" -ForegroundColor Green
+    return 'upgraded'
+}
+
+function Remove-EmptyScoopAppsFolders {
+    # Drop the now-empty folders Scoop leaves behind in
+    # "Start Menu\Programs\Scoop Apps" once its shortcuts were moved out.
+    foreach ($name in @('StartMenu', 'CommonStartMenu')) {
+        try {
+            $root = [Environment]::GetFolderPath($name)
+            if (-not $root) { continue }
+            $scoopApps = Join-Path (Join-Path $root 'Programs') 'Scoop Apps'
+            if (-not (Test-Path $scoopApps)) { continue }
+            for ($i = 0; $i -lt 5; $i++) {
+                $empty = @(Get-ChildItem $scoopApps -Recurse -Directory -Force -ErrorAction SilentlyContinue |
+                    Sort-Object { $_.FullName.Length } -Descending |
+                    Where-Object { -not (Get-ChildItem $_.FullName -Force -ErrorAction SilentlyContinue) })
+                if ($empty.Count -eq 0) { break }
+                foreach ($d in $empty) { Remove-Item -LiteralPath $d.FullName -Force -Recurse -ErrorAction SilentlyContinue }
+            }
+        } catch {}
+    }
+}
+
+function Restore-BatchShortcuts {
+    # Undo the shortcuts a parallel upgrade batch left in the real Start
+    # Menu/Desktop. A pre-existing link that was overwritten is restored from
+    # the snapshot; a new link is moved into the `shortcuts` store of the cache
+    # root it points at (the same store an install uses); a link that points
+    # nowhere in the cache is removed, never left in the user's menus.
+    # Returns the number of links that were affected.
+    param(
+        $Before,
+        [string]$CacheRoot
+    )
+    if ($null -eq $Before) { return 0 }
+    $affected = 0
+
+    foreach ($root in (Get-ShortcutFolders)) {
+        $files = @(Get-ChildItem $root -Recurse -File -Filter '*.lnk' -Force -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName })
+        foreach ($f in $files) {
+            $hash = Get-FileHashString -Path $f
+            if ($Before.ContainsKey($f)) {
+                if (-not $hash -or $hash -eq $Before[$f].Hash) { continue }
+                $backup = $Before[$f].Backup
+                if ($backup -and (Test-Path -LiteralPath $backup)) {
+                    try {
+                        Copy-Item -LiteralPath $backup -Destination $f -Force -ErrorAction Stop
+                        $affected++
+                        if ($VERBOSE) { Write-Host "[verbose] Restored pre-existing shortcut: $f" }
+                        continue
+                    } catch {}
+                }
+            }
+
+            $affected++
+            $info = Get-ShortcutLinkInfo -LinkPath $f -CacheRoot $CacheRoot
+            $owner = $null
+            if ($info -and $info.Hash) {
+                $candidate = Join-Path $CacheRoot $info.Hash
+                if (Test-Path -LiteralPath (Join-Path $candidate 'apps')) { $owner = $candidate }
+            }
+            if (-not $owner) {
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+                if ($VERBOSE) { Write-Host "[verbose] Removed shortcut from real menus: $f" }
+                continue
+            }
+            $destDir = Join-Path $owner 'shortcuts'
+            New-Item -ItemType Directory -Path $destDir -Force -ErrorAction SilentlyContinue | Out-Null
+            $leaf = [IO.Path]::GetFileName($f)
+            $dest = Join-Path $destDir $leaf
+            if (Test-Path -LiteralPath $dest) {
+                # Name already in the store: it is the previous version's link
+                # for the same package, so it is replaced; anything else keeps
+                # both, like Restore-ShortcutsAfterInstall does.
+                $old = Get-ShortcutLinkInfo -LinkPath $dest -CacheRoot $CacheRoot
+                $samePackage = $old -and $info -and ($old.Package -ieq $info.Package)
+                if (-not $samePackage) {
+                    $dest = Join-Path $destDir ("{0}-{1}.lnk" -f [IO.Path]::GetFileNameWithoutExtension($leaf), [guid]::NewGuid().ToString('N').Substring(0, 8))
+                }
+            }
+            try {
+                Move-Item -LiteralPath $f -Destination $dest -Force -ErrorAction Stop
+                if ($VERBOSE) { Write-Host "[verbose] Moved shortcut to $dest" }
+            } catch {
+                Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    Remove-EmptyScoopAppsFolders
+    return $affected
+}
+
+function Start-ScoopUpdateWorker {
+    # One `scoop update <pkg>` in its own process, with its cache root, download
+    # cache and config home in the child's environment. Setting them per child
+    # is what lets several roots be upgraded at the same time: the parent's
+    # process environment is never repointed.
+    param(
+        $Target,
+        [string]$DownloadCache,
+        [string]$ConfigHome,
+        [string]$OutPath
+    )
+    $code = @(
+        ('$env:SCOOP = ' + (ConvertTo-PsSingleQuoted $Target.Root)),
+        ('$env:SCOOP_CACHE = ' + (ConvertTo-PsSingleQuoted $DownloadCache)),
+        ('$env:SCOOP_CACHE_DIR = ' + (ConvertTo-PsSingleQuoted $DownloadCache))
+    )
+    if ($ConfigHome) { $code += ('$env:XDG_CONFIG_HOME = ' + (ConvertTo-PsSingleQuoted $ConfigHome)) }
+    $code += ('scoop update ' + (ConvertTo-PsSingleQuoted $Target.Package))
+    return (Start-Process -FilePath (Get-ShellExe) `
+        -ArgumentList @('-NoProfile', '-Command', ($code -join '; ')) `
+        -NoNewWindow -RedirectStandardOutput $OutPath -RedirectStandardError "$OutPath.err" -PassThru)
+}
+
+function Invoke-UpgradeSerialTarget {
+    # Upgrade one root through the per-package isolation path: its own Start
+    # Menu redirect, its own journal, its own rollback. Used when --jobs is 1.
+    # Returns 'upgraded', 'current' or 'failed'.
+    param($Pending, [string]$DownloadCache, [string]$ConfigHome)
+    $t = $Pending.Target
+    if (-not $SILENT) { Write-Host "`r[scoopx] Upgrading $($t.Package) $($t.Version) -> $($Pending.Latest)...                    " }
+    $journal = New-InstallJournal -CacheDir $t.Root -CreatedRoot $false -DestDir (Join-Path $t.Root 'shortcuts')
+    $run = $null
+    try {
+        $run = Invoke-ScoopInCacheRoot -CacheDir $t.Root -ScoopArgs @('update', $t.Package) -Journal $journal `
+            -PkgName $t.Package -Arch $t.Arch -DownloadCache $DownloadCache -ConfigHome $ConfigHome -Predownload
+    } catch {
+        Rollback-InstallJournal -Journal $journal
+        Report-UpgradeFailure -Target $t -Message $_.Exception.Message
+        return 'failed'
+    }
+    if (-not $run -or $run.ExitCode -ne 0) {
+        # The same rollback as a failed install: new shortcuts leave the real
+        # menus, the previous env/PATH comes back, temp files go. Files Scoop
+        # already unpacked under the root stay - it pre-existed, so it is never
+        # deleted here.
+        Rollback-InstallJournal -Journal $journal
+        Report-UpgradeFailure -Target $t -Output $(if ($run) { @($run.Output) } else { @() })
+        return 'failed'
+    }
+    if (@($run.Output | Where-Object { $_ -match 'Running process detected' }).Count -gt 0) {
+        Report-UpgradeInUse -Target $t
+        return 'failed'
+    }
+    return (Complete-UpgradeTarget -Target $t -Manifest $Pending.Manifest)
+}
+
+function Invoke-UpgradeParallel {
+    # Upgrade several roots at once. The shared shell state is handled once for
+    # the whole batch: HKCU\Environment and the machine PATH are snapshotted
+    # before the first child and restored after the last, and every .lnk the
+    # children/installers leave in the real menus is routed back into the store
+    # of the cache root it points at afterwards. The real "Scoop Apps" folder is
+    # not moved during a parallel batch: with several Scoop processes writing
+    # shortcuts at once it would have to stay hidden for the whole run, so the
+    # snapshot/rollback pass covers them instead (the same trade-off an install
+    # makes when its pre-download fails).
+    # A worker that fails is retried once, serially, before the batch state is
+    # restored: two workers fetching archives with the same file name share one
+    # `.download` temp file in the download cache, so a collision shows up as a
+    # failed worker rather than as a broken archive.
+    # Returns @{ Upgraded; Current; Failed }.
+    param($Pending, [int]$Jobs, [string]$DownloadCache, [string]$ConfigHome)
+
+    $result = [PSCustomObject]@{ Upgraded = 0; Current = 0; Failed = 0 }
+    $workDir = Join-Path $env:TEMP "scoopx_upgrade_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    New-Item -ItemType Directory -Path $workDir -Force -ErrorAction SilentlyContinue | Out-Null
+
+    $state = [PSCustomObject]@{
+        UserEnvBefore  = (Get-UserEnvSnapshot)
+        MachinePath    = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        ShortcutBefore = (Get-ShortcutSnapshot -BackupDir (Join-Path $workDir 'shortcuts-backup'))
+    }
+
+    $running = @()
+    $retry = @()
+    $next = 0
+    try {
+        if (-not $SILENT) {
+            Write-Host "`r[scoopx] Upgrading $($Pending.Count) packages, $Jobs at a time...                    "
+        }
+        while ($next -lt $Pending.Count -or $running.Count -gt 0) {
+            while ($running.Count -lt $Jobs -and $next -lt $Pending.Count) {
+                $p = $Pending[$next]; $next++
+                $outPath = Join-Path $workDir ("out-{0}.txt" -f $p.Target.Key)
+                if ($VERBOSE) { Write-Host "[verbose] Upgrading $($p.Target.Package) $($p.Target.Version) -> $($p.Latest)" }
+                try {
+                    $proc = Start-ScoopUpdateWorker -Target $p.Target -DownloadCache $DownloadCache -ConfigHome $ConfigHome -OutPath $outPath
+                } catch {
+                    Report-UpgradeFailure -Target $p.Target -Message $_.Exception.Message
+                    $result.Failed++
+                    $retry += $p
+                    continue
+                }
+                $running += [PSCustomObject]@{ Pending = $p; Process = $proc; OutPath = $outPath }
+            }
+            if ($running.Count -eq 0) { continue }
+
+            # Poll instead of WaitAny: a Process handle is not a WaitHandle, and
+            # the counts here are small.
+            $done = @($running | Where-Object { $_.Process -and $_.Process.HasExited })
+            if ($done.Count -eq 0) { Start-Sleep -Milliseconds 150; continue }
+
+            foreach ($w in $done) {
+                $running = @($running | Where-Object { -not ($_.Process -and $w.Process -and ($_.Process.Id -eq $w.Process.Id)) })
+                $exitCode = 1
+                try { $w.Process.WaitForExit(); $exitCode = $w.Process.ExitCode } catch { $exitCode = 1 }
+                $output = @()
+                if (Test-Path -LiteralPath $w.OutPath) { $output += @(Get-Content -LiteralPath $w.OutPath -ErrorAction SilentlyContinue) }
+                if (Test-Path -LiteralPath "$($w.OutPath).err") { $output += @(Get-Content -LiteralPath "$($w.OutPath).err" -ErrorAction SilentlyContinue) }
+                Remove-Item $w.OutPath, "$($w.OutPath).err" -Force -ErrorAction SilentlyContinue
+                if ($exitCode -ne 0) { Report-UpgradeFailure -Target $w.Pending.Target -Output $output; $result.Failed++; $retry += $w.Pending; continue }
+                if (@($output | Where-Object { $_ -match 'Running process detected' }).Count -gt 0) {
+                    Report-UpgradeInUse -Target $w.Pending.Target
+                    $result.Failed++
+                    continue
+                }
+                if ((Complete-UpgradeTarget -Target $w.Pending.Target -Manifest $w.Pending.Manifest) -eq 'upgraded') {
+                    $result.Upgraded++
+                } else {
+                    $result.Current++
+                }
+            }
+        }
+
+        # A failure in a parallel batch is often a transient one - two workers
+        # fetching archives with the same file name share one `.download` temp
+        # file, and a slow mirror can time out. Retry those one at a time
+        # (per-package isolation, no other worker running) instead of leaving
+        # the user to re-run the whole batch. A target that fails again stays
+        # counted as failed.
+        if ($retry.Count -gt 0) {
+            if (-not $SILENT) { Write-Host "`r[scoopx] Retrying $($retry.Count) failed upgrade(s) one at a time...                    " }
+            foreach ($p in $retry) {
+                $status = Invoke-UpgradeSerialTarget -Pending $p -DownloadCache $DownloadCache -ConfigHome $ConfigHome
+                if ($status -eq 'failed') { continue }
+                $result.Failed--
+                if ($status -eq 'upgraded') { $result.Upgraded++ } else { $result.Current++ }
+            }
+        }
+    } finally {
+        try {
+            $n = Restore-UserEnvFromSnapshot -Snapshot $state.UserEnvBefore
+            if ($n -gt 0 -and $VERBOSE) { Write-Host "[verbose] Restored $n persistent environment value(s) after the batch" }
+        } catch {}
+        if ($null -ne $state.MachinePath) {
+            try {
+                $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+                if ($cur -ne $state.MachinePath) {
+                    [Environment]::SetEnvironmentVariable('Path', $state.MachinePath, 'Machine')
+                    if ($VERBOSE) { Write-Host "[verbose] Restored machine PATH after the batch" }
+                }
+            } catch {}
+        }
+        try {
+            $n = Restore-BatchShortcuts -Before $state.ShortcutBefore -CacheRoot (Join-Path $SCOOPX_DATA 'cache')
+            if ($n -gt 0 -and -not $SILENT) { Write-Host "[scoopx] Moved $n Start Menu/Desktop shortcut(s) into the cache." }
+        } catch {}
+        Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    return $result
+}
+
 function Invoke-Upgrade {
     # `scoopx upgrade [package...]`: move cached packages to the version their
     # bucket manifest now names, by running Scoop's own `scoop update <package>`
@@ -4798,8 +5114,10 @@ function Invoke-Upgrade {
     #
     # Without a package every root is considered; only version-less roots are
     # upgraded, because `pkg@1.2` / `pkg@latest` were asked for a version.
+    # -Jobs > 1 runs that many `scoop update` processes at once; -Jobs 1 keeps
+    # the per-package isolation (own Start Menu redirect and rollback).
     # Returns the process exit code (0 = nothing failed).
-    param([string[]]$Packages, [bool]$DryRun)
+    param([string[]]$Packages, [bool]$DryRun, [int]$Jobs = 4)
 
     $scoopReal = Get-RealScoopRoot
     if (-not $scoopReal) {
@@ -4855,11 +5173,12 @@ function Invoke-Upgrade {
     # self-updating Scoop / syncing buckets and keeps the user's config.json
     # untouched.
     $configHome = $null
-    if (-not $DryRun) { $configHome = New-ScoopConfigHome }
     $upgraded = 0; $current = 0; $skipped = 0
+    $pending = @()
 
     $null = Enter-ScoopxLock
     try {
+        if (-not $DryRun) { $configHome = New-ScoopConfigHome }
         Repair-ScoopAppsFolder -Folder (Get-ScoopAppsFolder)
 
         foreach ($t in $targets) {
@@ -4915,63 +5234,41 @@ function Invoke-Upgrade {
                 continue
             }
 
-            if (-not $SILENT) { Write-Host "`r[scoopx] Upgrading $($t.Package) $($t.Version) -> $latest...                    " }
             # `scoop update` resolves the manifest from <root>\buckets, which a
             # root adopted from drift or copied from the real Scoop may miss.
             Connect-CacheRootBuckets -CacheDir $t.Root
-            $journal = New-InstallJournal -CacheDir $t.Root -CreatedRoot $false -DestDir (Join-Path $t.Root 'shortcuts')
-            $run = $null
-            try {
-                $run = Invoke-ScoopInCacheRoot -CacheDir $t.Root -ScoopArgs @('update', $t.Package) -Journal $journal `
-                    -PkgName $t.Package -Arch $t.Arch -DownloadCache $downloadCache -ConfigHome $configHome -Predownload
-            } catch {
-                Rollback-InstallJournal -Journal $journal
-                Write-Host "  $($t.Package) : upgrade failed: $($_.Exception.Message)" -ForegroundColor Red
-                $failed++
-                continue
-            }
-            if (-not $run -or $run.ExitCode -ne 0) {
-                # The same rollback as a failed install: the new shortcuts leave
-                # the real menus, the previous env/PATH comes back, temp files
-                # go. The files Scoop already unpacked under the old root stay -
-                # the root pre-existed, so it is never deleted here.
-                Rollback-InstallJournal -Journal $journal
-                Write-Host "  $($t.Package) : scoop update failed" -ForegroundColor Red
-                foreach ($line in @($run.Output)) { if ($line) { Write-Host "    $line" } }
-                $failed++
-                continue
-            }
-            if (@($run.Output | Where-Object { $_ -match 'Running process detected' }).Count -gt 0) {
-                # Scoop refuses to touch an app that is running (it is - the run
-                # in the cache may be detached); nothing was changed.
-                Write-Host "  $($t.Package) : in use by a running process, skipped" -ForegroundColor Yellow
-                $failed++
-                continue
-            }
+            $pending += [PSCustomObject]@{ Target = $t; Manifest = $manifest; Latest = $latest }
+        }
 
-            # The version changed, the key did not: refresh the index row from
-            # the disk (which now follows the new `current` junction).
-            $after = Get-CacheRootMetadata -Root $t.Root -Package $t.Package
-            Set-CacheIndexEntry -Key $t.Key -Meta $after
-
-            # A new version may change the manifest's env_add; Run-WithEnv
-            # replays it from this file, so it is refreshed (or dropped when the
-            # new manifest no longer declares one).
-            $envAddPath = Join-Path $t.Root 'env_add.json'
-            if ($manifest.env_add) {
-                $envAdd = @{}
-                foreach ($prop in $manifest.env_add.PSObject.Properties) { $envAdd[$prop.Name] = $prop.Value }
-                $envAdd | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $envAddPath -Encoding UTF8
-            } else {
-                Remove-Item -LiteralPath $envAddPath -Force -ErrorAction SilentlyContinue
+        if ($pending.Count -gt 0) {
+            # --jobs 0 = auto: one worker per CPU, capped, and never more
+            # workers than packages.
+            $workers = $Jobs
+            if ($workers -le 0) {
+                $workers = [Environment]::ProcessorCount
+                if ($workers -gt 8) { $workers = 8 }
             }
-            $now = if ($after -and $after.Version) { [string]$after.Version } else { $latest }
-            if ($now -eq [string]$t.Version) {
-                Write-Host "  $($t.Package) $now : already current (scoop changed nothing)"
-                $current++
+            if ($workers -gt $pending.Count) { $workers = $pending.Count }
+            if ($workers -lt 1) { $workers = 1 }
+            if ($VERBOSE) { Write-Host "[verbose] $($pending.Count) package(s), up to $workers at a time" }
+
+            if ($workers -eq 1) {
+                # One at a time: each run gets its own Start Menu redirect and
+                # its own journal, so a failure is rolled back per package.
+                foreach ($p in $pending) {
+                    $status = Invoke-UpgradeSerialTarget -Pending $p -DownloadCache $downloadCache -ConfigHome $configHome
+                    if ($status -eq 'upgraded') { $upgraded++ }
+                    elseif ($status -eq 'current') { $current++ }
+                    else { $failed++ }
+                }
             } else {
-                Write-Host "  $($t.Package) : $($t.Version) -> $now" -ForegroundColor Green
-                $upgraded++
+                # Several Scoop processes at once: the shell state is
+                # snapshotted once for the batch and shortcuts are routed
+                # afterwards (see Invoke-UpgradeParallel).
+                $batch = Invoke-UpgradeParallel -Pending $pending -Jobs $workers -DownloadCache $downloadCache -ConfigHome $configHome
+                $upgraded += $batch.Upgraded
+                $current += $batch.Current
+                $failed += $batch.Failed
             }
         }
     } finally {
@@ -5008,6 +5305,9 @@ $script:SCOOP_FROM = $null; $SCOOP_INDEP = $false; $SCOOP_SKIP_HASH = $false
 $SCOOP_NO_UPDATE = $true; $SCOOP_ARCH = $null
 $PACKAGE = $null; $BIN = $null; $BIN_ARGS = @(); $SHORTCUT = $null
 $SYSTEM_LINKS = $false; $DRY_RUN = $false
+# --jobs: how many `scoop update` processes `upgrade` may run at once.
+# 0 = one per CPU (capped), 1 = strictly one at a time.
+$UPGRADE_JOBS = 4
 $SUBCOMMAND = $null; $SUBCOMMAND_ARG = $null; $SUBCOMMAND_ARG2 = $null
 # --cached-only: answer from the cache or fail; never install, never download.
 # --no-size / --size: measuring a root is a recursive walk, opt-in for export.
@@ -5106,6 +5406,22 @@ while ($i -lt $allArgs.Count) {
         Write-Host "ERROR: --deps expects 'real', 'none' or 'scoopx' (got '$val')"; exit 1
     }
     if ($arg -eq '--fix') { $CACHE_FIX = $true; $i++; continue }
+    if ($arg -eq '--jobs' -or $arg -eq '-j') {
+        $i++
+        if ($i -ge $allArgs.Count) { Write-Host "ERROR: --jobs needs a number (0 = one per CPU)"; exit 1 }
+        $n = 0
+        if (-not [int]::TryParse($allArgs[$i], [ref]$n) -or $n -lt 0) {
+            Write-Host "ERROR: --jobs expects a number >= 0 (0 = one per CPU)"; exit 1
+        }
+        $UPGRADE_JOBS = $n; $i++; continue
+    }
+    if ($arg -like '--jobs=*') {
+        $n = 0
+        if (-not [int]::TryParse($arg.Substring(7), [ref]$n) -or $n -lt 0) {
+            Write-Host "ERROR: --jobs expects a number >= 0 (0 = one per CPU)"; exit 1
+        }
+        $UPGRADE_JOBS = $n; $i++; continue
+    }
     if ($arg -eq '--json') { $JSON_OUT = $true; $i++; continue }
     if ($arg -eq '--compress') { $JSON_COMPRESS = $true; $i++; continue }
     if ($arg -eq '--no-size') { $NO_SIZE = $true; $i++; continue }
@@ -5211,7 +5527,7 @@ switch ($SUBCOMMAND) {
         $targets = @()
         if ($BIN) { $targets += $BIN }
         if ($BIN_ARGS) { $targets += @($BIN_ARGS) }
-        $code = Invoke-Upgrade -Packages $targets -DryRun $DRY_RUN
+        $code = Invoke-Upgrade -Packages $targets -DryRun $DRY_RUN -Jobs $UPGRADE_JOBS
         exit $(if ($null -ne $code) { [int]$code } else { 0 })
     }
     'hasbin'   { Invoke-HasBin; exit $LASTEXITCODE }
