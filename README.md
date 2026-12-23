@@ -107,6 +107,13 @@ wscript.exe scoopx.vbs <bin> [args...]
 | `upgrade [pkg...] [--jobs N] [--dry-run]` | Move cached packages to the latest manifest version with Scoop's own `scoop update`, inside the cache root. Without a package every cached package is checked; pinned roots (`pkg@1.2`) are left alone. Up to `--jobs` runs at once (default 4, `0` = one per CPU, `1` = one at a time). |
 | `help [command] [action]` | Help for one command, or for one cache action (`help cache verify`). `scoopx <command> --help` does the same. |
 
+The split is by **what a command acts on**: package/run commands (`install`,
+`upgrade`, `shortcut`, `binpath`, `listbin`, `hasbin`) are top-level, `cache`
+actions maintain the store itself (a package name there is only a filter), and
+`links` / `repair` maintain the real menus. That is why `upgrade` is top-level
+while `purge` is a `cache` action — see
+[docs/scoopx.md](docs/scoopx.md#command-taxonomy).
+
 ### Options
 
 | Option | Description |

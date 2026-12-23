@@ -445,6 +445,30 @@ per-package path above.
 | `scoopx upgrade [pkg...] [--jobs N] [--dry-run]` | Upgrade cached packages in place with Scoop's own `scoop update` (see 2.6). Without a package every root is checked; up to `--jobs` upgrades run at once. |
 | `scoopx help [command] [action]` | Help for one command or one cache action; same as `scoopx <command> --help`. |
 
+#### Command taxonomy
+
+The split is by **what a command acts on**, not by whether it writes to disk.
+
+| Object | Commands | Why there |
+|---|---|---|
+| A package / one run | the default action (install + run), `upgrade`, `shortcut`, `binpath`, `listbin`, `hasbin` | Parse a package and its manifest; may install or upgrade one and run something from it |
+| The cache store | `cache list\|export\|find\|purge\|verify` | The subject is `<data>\cache` and `index.json`; a package name is only a filter |
+| The shell's links and menus | `links`, `repair` | The subject is the real Start Menu / Desktop, which can span several cache roots |
+| Metadata | `help`, `--version` | — |
+
+Read-only is not a group of its own: `binpath`, `hasbin` and `listbin` write
+nothing and are still top-level, because they are about a package. `cache purge`
+and `cache verify --fix` do write and are still `cache` actions, because they
+delete/repair **the store**. The dividing question is "what is the noun?", not
+"does it mutate?".
+
+`upgrade` therefore is a top-level verb next to `install`: it changes which
+version a cache root holds and goes through the whole install transaction (the
+global lock, `Scoop Apps`/environment isolation, the install journal, the
+`env_add` replay, the `--jobs` workers). `purge` stays under `cache`: it removes
+roots, and `<pkg>` only narrows which roots. Naming follows Scoop itself, where
+`scoop update <app>` is a verb and `scoop cache` manages the download cache.
+
 ### 3.2 Options
 
 scoopx's own options must come *before* the binary (`scoopx --wait mpv`); once
