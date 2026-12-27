@@ -649,33 +649,32 @@ the target's PE optional header (`Subsystem` field, offset `0x44`: `2` = GUI,
 - **Not a PE image** (a `.cmd`/`.bat` wrapper, an unreadable file) → treated as
   a console program and waited for, because that is the safe assumption.
 
-#### The console wrapper of a GUI program
+#### The console build of a GUI program (`mpv.com`)
 
-One shape defeats the subsystem rule, and it is common: a package ships a
-`.com` next to an `.exe`. mpv's manifest declares `bin: mpv.com` and
-`shortcuts: [mpv.exe, mpv]` - the `.com` is the console build, a
-console-subsystem image that forwards to the GUI `mpv.exe` and waits for it.
-Read on its own it is a console program, so the console stayed for the whole of
-`scoopx mpv movie.mkv`; the window the user saw *was* the console scoopx had
-been started in, and it closed when the film ended.
+One shape looks like it should be GUI and deliberately is not: mpv's manifest
+declares `bin: mpv.com` next to `shortcuts: [mpv.exe, mpv]`. The `.com` is the
+console build - a console-subsystem image that forwards to the GUI `mpv.exe` and
+waits for it - so the subsystem rule calls it a console program and waits:
 
-So a `.com` whose same-named `.exe` is a GUI image is treated as a GUI
-program, and the decision moves from "what image is this" to "what was it asked
-to do":
+```
+scoopx mpv movie.mkv        # bin is mpv.com: console program, waited for,
+                            # the window stays until playback ends
+```
 
-| Invocation | Mode | Why |
-|---|---|---|
-| `scoopx mpv movie.mkv` | detached | a file to play is a GUI session |
-| `scoopx mpv https://...` | detached | same, a URL to play |
-| `scoopx mpv` | detached | bare name: open the player |
-| `scoopx mpv --version` | waited | options only: the printed text is the result |
-| `scoopx mpv movie.mkv > log.txt` | waited | stdout/stderr redirected: a pipe wants the text |
-| `scoopx --gui mpv --version` | detached | `--async`/`--gui` overrides |
-| `scoopx --wait mpv movie.mkv` | waited | `--wait` overrides |
+That is on purpose, and the alternatives are explicit rather than guessed:
 
-The wrapper itself is started detached, never replaced by the `.exe`, so
-whatever else it does - forwarding arguments, setting up a path - still
-happens. The `.exe` is only read to learn that the pair is GUI.
+| Want | Command |
+|---|---|
+| The GUI entry point (manifest shortcut, `mpv.exe`), with the file | `scoopx shortcut mpv mpv movie.mkv` |
+| The same through `--from` | `scoopx --from mpv mpv movie.mkv` |
+| Keep the console bin but detach it | `scoopx --async mpv movie.mkv` |
+| Console text (`--version` and the like) | `scoopx mpv --version` (waited, printed) |
+
+scoopx does not decide "GUI" from a sibling `.exe`: the console build exists to
+print, so a rule that swapped it away would silently cost `mpv --version` its
+output. The shortcut name is the manifest's own statement of which entry point
+is the GUI one.
+
 `--async` (its old spelling `--gui` still works) and `--wait` override the
 decision:
 
