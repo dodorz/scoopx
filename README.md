@@ -148,6 +148,15 @@ while `purge` is a `cache` action — see
 > detached, so the console window closes with `scoopx` instead of staying open
 > for its whole lifetime, while a console program is waited for as before.
 >
+> A console wrapper of a GUI program counts as GUI: `mpv`'s manifest exposes
+> `mpv.com`, a console image that forwards to the GUI `mpv.exe` and waits
+> for it, so `mpv.exe`'s sibling decides. Such a pair is detached when it is
+> given a file to open (or nothing at all), which is why `scoopx mpv movie.mkv`
+> no longer keeps its console until the film ends; with options only
+> (`scoopx mpv --version`) or with stdout redirected into a pipe, the wrapper's
+> text is the result, so it is still run and waited for. `--wait` and
+> `--async` override either way.
+>
 > scoopx reads its own options only *before* the binary: `scoopx --wait mpv`,
 > not `scoopx mpv --wait` (the latter is handed to mpv). This is the same rule
 > that keeps `scoopx jq --help` reaching jq.

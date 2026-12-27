@@ -30,7 +30,7 @@ $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 # says otherwise. It is read by the helpers below at call time, so the option
 # parser can still reassign it before anything touches the cache.
 $SCOOPX_DATA = if ($env:SCOOPX_DATA) { $env:SCOOPX_DATA } else { Join-Path $env:LOCALAPPDATA 'scoopx' }
-$VERSION = '1.14.0'
+$VERSION = '1.15.0'
 $script:SCOOPX_LOCK_DEPTH = 0
 $script:SCOOPX_LOCK_HELD = 0
 
@@ -589,6 +589,11 @@ function Show-Help {
     Write-Host "                         is then lost). Without either flag the PE subsystem"
     Write-Host "                         decides: a GUI program is detached and the console"
     Write-Host "                         closes with scoopx, a console program is waited for."
+    Write-Host "                         A console wrapper with a GUI sibling (mpv's"
+    Write-Host "                         'mpv.com' next to 'mpv.exe') counts as GUI when it"
+    Write-Host "                         is given a file/bare name to open, so the console"
+    Write-Host "                         closes while the player runs; '--wait' or a pipe"
+    Write-Host "                         keeps its console output."
     Write-Host "  --wait                 Never detach: wait for the program whatever it is"
     Write-Host "  --cached-only          Use the cache or fail; never install or download."
     Write-Host "                         A bin name is also resolved inside the cache, so"
@@ -1131,11 +1136,69 @@ function Resolve-ShimTarget {
     return [PSCustomObject]@{ Path = $target; Args = $shimArgs }
 }
 
+function Get-GuiCompanion {
+    # `foo.com` is the console build of a GUI program (mpv ships `mpv.com` next
+    # to `mpv.exe`, and the manifest's bin entry points at the .com). It is a
+    # PE console image that forwards to the GUI exe and waits for it, so the
+    # subsystem field alone says "console program": `scoopx mpv movie.mkv` kept
+    # its console open until the film ended, and the wrapper's window was the
+    # console scoopx was started in. A GUI sibling changes what the pair is, so
+    # it is reported here and the launch decision treats the pair as GUI.
+    # Returns the GUI exe, or $null when this is not such a wrapper.
+    param([string]$Path)
+    if (-not $Path -or -not ($Path -match '\.com$')) { return $null }
+    $exe = [IO.Path]::ChangeExtension($Path, '.exe')
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
+    if ((Get-ImageSubsystem -Path $exe) -ne 2) { return $null }
+    return $exe
+}
+
+function Test-GuiInvocation {
+    # Is this run a GUI session, or is the console output the point?
+    #   bare name (no arguments)      open the program -> GUI
+    #   a file, a URL, a playlist     -> GUI
+    #   options only (`--version`)    the text is the result -> console
+    #   stdout/stderr redirected      a pipe wants the text -> console
+    # Only asked about a console wrapper that has a GUI sibling, so a program
+    # with no such wrapper is never affected.
+    param([array]$Arguments)
+    try {
+        if ([Console]::IsOutputRedirected) { return $false }
+        if ([Console]::IsErrorRedirected) { return $false }
+    } catch { return $false }
+    if (-not $Arguments -or @($Arguments).Count -eq 0) { return $true }
+    foreach ($a in $Arguments) {
+        $s = [string]$a
+        if (-not $s) { continue }
+        # An argument that is not an option is something to play/open. `-` alone
+        # is stdin for mpv and is still not an option string.
+        if ($s -ne '-' -and -not $s.StartsWith('-')) { return $true }
+    }
+    return $false
+}
+
+function Test-DetachDecision {
+    # The launch decision, in one place: $true when the program is started
+    # detached (scoopx exits at once, so the console closes), $false when it is
+    # run in this console and waited for. `--async` always detaches, a GUI image
+    # detaches, and a console wrapper of a GUI image detaches for a GUI
+    # invocation (Test-GuiInvocation). Everything else keeps the console.
+    param([string]$Path, [array]$Arguments = @())
+    if ($LAUNCH_MODE -eq 'async') { return $true }
+    $subsystem = Get-ImageSubsystem -Path $Path
+    if ($subsystem -eq 2) { return $true }
+    if ($subsystem -eq 3 -and (Get-GuiCompanion -Path $Path) -and (Test-GuiInvocation -Arguments $Arguments)) { return $true }
+    return $false
+}
+
 function Invoke-PackageBinary {
     # The one place a package's program is started. The launch mode is decided
     # per image: a GUI image is detached, so the console closes with scoopx
     # instead of staying for the program's lifetime, while a console image is
     # run here and waited for (detaching it would cost it its output).
+    # A console image that is the wrapper of a GUI one (`mpv.com` -> `mpv.exe`)
+    # counts as GUI when the run is a GUI session - see Test-GuiInvocation; the
+    # wrapper itself is detached, never replaced, so it keeps forwarding.
     # `--async` (alias `--gui`) forces the detach, `--wait` forces the wait, and
     # with neither the PE subsystem decides.
     param(
@@ -1143,9 +1206,11 @@ function Invoke-PackageBinary {
         [array]$Arguments = @()
     )
     if ($LAUNCH_MODE -ne 'wait') {
-        $subsystem = Get-ImageSubsystem -Path $Path
-        if (($LAUNCH_MODE -eq 'async') -or ($subsystem -eq 2)) {
-            if ($LAUNCH_MODE -eq 'async' -and $subsystem -ne 2 -and -not $SILENT) {
+        $isGui = ((Get-ImageSubsystem -Path $Path) -eq 2)
+        $companion = if ($isGui) { $null } else { Get-GuiCompanion -Path $Path }
+        if (Test-DetachDecision -Path $Path -Arguments $Arguments) {
+            if ($VERBOSE -and $companion) { Write-Host "[verbose] $([IO.Path]::GetFileName($Path)) wraps GUI $([IO.Path]::GetFileName($companion)); detaching" -ForegroundColor Yellow }
+            if ($LAUNCH_MODE -eq 'async' -and -not $isGui -and -not $SILENT) {
                 Write-Host "[scoopx] --async: '$([IO.Path]::GetFileName($Path))' is not a GUI image; detaching it anyway, so its console output is lost." -ForegroundColor Yellow
             }
             try {
@@ -2966,8 +3031,10 @@ function Invoke-Default {
             $launchPath = $null
             $launchArgs = $BIN_ARGS
             if ($LAUNCH_MODE -ne 'wait' -and $candidate) {
-                $detachTarget = ($LAUNCH_MODE -eq 'async') -or ((Get-ImageSubsystem -Path $candidate) -eq 2)
-                if ($detachTarget) {
+                # Same decision as Invoke-PackageBinary, so a shim that points at
+                # `mpv.com` (a console wrapper of the GUI `mpv.exe`) behaves like
+                # the cache path does.
+                if (Test-DetachDecision -Path $candidate -Arguments $BIN_ARGS) {
                     $launchPath = $candidate
                     if ($shim) { $launchArgs = @($shim.Args) + $BIN_ARGS }
                     if ($VERBOSE) { Write-Host "[verbose] Launching detached: $candidate" -ForegroundColor Yellow }
@@ -5514,7 +5581,8 @@ Register-EngineEvent -SourceIdentifier PowerShell.Exiting -Action { if ($script:
 $SILENT = $false; $NO_CLEANUP = $false; $NO_CACHE = $false
 $VERBOSE = $false; $ISOLATED = $false; $CACHE_FIX = $false; $JSON_OUT = $false
 # Launch mode for the program: 'auto' (default: a GUI image is detached, a
-# console image is waited for), 'async' (--async / --gui: always detach) or
+# console image is waited for, and a console wrapper with a GUI sibling counts
+# as GUI for a GUI invocation), 'async' (--async / --gui: always detach) or
 # 'wait' (--wait: never detach).
 $LAUNCH_MODE = 'auto'
 $DEPS_MODE = 'real'; $DEPS_EXPLICIT = $false

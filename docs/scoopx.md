@@ -635,6 +635,33 @@ the target's PE optional header (`Subsystem` field, offset `0x44`: `2` = GUI,
 - **Not a PE image** (a `.cmd`/`.bat` wrapper, an unreadable file) → treated as
   a console program and waited for, because that is the safe assumption.
 
+#### The console wrapper of a GUI program
+
+One shape defeats the subsystem rule, and it is common: a package ships a
+`.com` next to an `.exe`. mpv's manifest declares `bin: mpv.com` and
+`shortcuts: [mpv.exe, mpv]` - the `.com` is the console build, a
+console-subsystem image that forwards to the GUI `mpv.exe` and waits for it.
+Read on its own it is a console program, so the console stayed for the whole of
+`scoopx mpv movie.mkv`; the window the user saw *was* the console scoopx had
+been started in, and it closed when the film ended.
+
+So a `.com` whose same-named `.exe` is a GUI image is treated as a GUI
+program, and the decision moves from "what image is this" to "what was it asked
+to do":
+
+| Invocation | Mode | Why |
+|---|---|---|
+| `scoopx mpv movie.mkv` | detached | a file to play is a GUI session |
+| `scoopx mpv https://...` | detached | same, a URL to play |
+| `scoopx mpv` | detached | bare name: open the player |
+| `scoopx mpv --version` | waited | options only: the printed text is the result |
+| `scoopx mpv movie.mkv > log.txt` | waited | stdout/stderr redirected: a pipe wants the text |
+| `scoopx --gui mpv --version` | detached | `--async`/`--gui` overrides |
+| `scoopx --wait mpv movie.mkv` | waited | `--wait` overrides |
+
+The wrapper itself is started detached, never replaced by the `.exe`, so
+whatever else it does - forwarding arguments, setting up a path - still
+happens. The `.exe` is only read to learn that the pair is GUI.
 `--async` (its old spelling `--gui` still works) and `--wait` override the
 decision:
 
