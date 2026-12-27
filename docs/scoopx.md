@@ -248,6 +248,7 @@ folder. So all of it serialises on one named mutex,
 |---|---|
 | `Install-Package` (snapshot, redirect, scoop install, restore, index write) | yes, first thing after parsing |
 | `upgrade` (same isolation, plus `scoop update` and the index write) | yes, for the whole run, including every parallel worker |
+| `cache clean` (removes version directories inside roots) | yes |
 | `cache purge` (single package and whole cache) | yes |
 | `cache verify --fix` | yes |
 | `links fix` (not `check`, and not `--dry-run`) | yes |
@@ -418,8 +419,44 @@ per-package path above.
 | Index | The key is version-less on purpose, so after the upgrade `index.json` is rewritten from the disk (`Set-CacheIndexEntry`). `Get-CacheRootMetadata` reads the version from `current`, so a root holding both the old and new version directory reports the new one. |
 | Shortcuts | The new `.lnk` files land in the root's `shortcuts` store, like an install. If Scoop removed the old version directory, a stored link can go `dead`; `scoopx links fix` relocates it. |
 | Dependencies | Only the named package is updated. A reused dependency (`--deps real`/`scoopx`) follows your real Scoop; a private copy (`--deps none`) is left as it is. |
+| The version it replaced | Stays in the root until something removes it. `scoop update` deliberately keeps the old version and leaves the removal to `scoop cleanup`; scoopx has no rollback to the old version (`scoopx pkg@1.2` re-caches a pinned root instead), so `--clean` does that removal right after a successful upgrade, and `scoopx cache clean` does it afterwards for runs that skipped the flag. |
 
----
+#### Superseded versions (`cache clean`)
+
+`upgrade` runs the update, not the cleanup, so a root can be perfectly healthy
+and still carry the previous version. That is the same situation `scoop cleanup`
+exists for, and scoopx's equivalent is `scoopx cache clean`:
+
+```powershell
+scoopx cache clean --dry-run      # how much is reclaimable, per package
+scoopx cache clean                # remove every superseded version
+scoopx cache clean 7zip aria2     # only these packages
+scoopx upgrade --clean            # remove them as part of the upgrade
+```
+
+What it removes is only `apps\<pkg>\<version>` directories that are not the
+current one. The root, its `current`, its `shims`, its `buckets` and its
+`shortcuts` store all stay, so `cache purge` is still the command for "delete
+the root". Both layouts Scoop produces are handled:
+
+| Layout | How the current version is found |
+|---|---|
+| `current` is a junction to `<version>` (normal installs) | the junction's target leaf |
+| `<version>` is a link to `current` (the reverse-junction layout these roots use after `scoop update`) | the version directory whose target leaf is `current` |
+| neither (no `current`, no link) | the newest version name, the same fallback Scoop uses |
+
+Deliberately **not** delegated to `scoop cleanup`:
+
+- one Scoop process per package is not worth it, and the decision is a directory
+  listing;
+- `scoop cleanup -k` also deletes outdated downloads, and that download cache
+  belongs to the real Scoop, which scoopx leaves alone by design.
+
+Deletion reuses `Remove-CacheRoot`, so a junction held inside a version directory
+is unlinked rather than followed. `cache verify` reports the backlog
+(`Note: N superseded version directories …, X MB reclaimable - run 'scoopx cache
+clean'`) so a store full of old versions shows up in a health check instead of
+being discovered by accident.
 
 ## 3. Usage
 
@@ -440,6 +477,7 @@ per-package path above.
 | `scoopx cache [list] [filter] [--json] [--no-size]` | List cached applications and disk usage (the default view). |
 | `scoopx cache export [filter] [--size] [--compress]` | JSON inventory of every runnable entry point (bins, shortcuts, shims) with absolute paths, args and the package's environment. Read-only, offline, no lock. |
 | `scoopx cache find <name> [--json]` | Which cached package provides this bin/shim/shortcut. |
+| `scoopx cache clean [pkg]` | Remove the version directories an `upgrade` superseded (the `scoop cleanup` of the cache). |
 | `scoopx cache purge [pkg]` | Remove all cached packages, or one package (matched in the index and on disk). |
 | `scoopx cache verify [--fix]` | Validate cache roots against the disk; `--fix` removes broken roots and re-indexes usable ones. |
 | `scoopx upgrade [pkg...] [--jobs N] [--dry-run]` | Upgrade cached packages in place with Scoop's own `scoop update` (see 2.6). Without a package every root is checked; up to `--jobs` upgrades run at once. |
@@ -498,7 +536,8 @@ the first positional is known, the rest of the line belongs to the program.
 | `--size` | With `cache export`: add a per-root `size`. |
 | `--compress` | With `cache export`: single-line JSON. |
 | `--fix` | With `cache verify`: remove broken roots and re-index usable ones; with `links`: rewrite/relocate broken links. |
-| `--dry-run` | With `links fix` or `upgrade`: show the plan without changing anything. |
+| `--dry-run` | With `links fix`, `upgrade` or `cache clean`: show the plan without changing anything. |
+| `--clean` | With `upgrade`: also delete the version each successful upgrade superseded. |
 | `--jobs N`, `-j N` | With `upgrade`: how many `scoop update` runs at once. Default 4; `0` = one per CPU (capped at 8); `1` = one at a time with per-package isolation. |
 | `--system` | With `links`: include the real Start Menu and Desktop in the scan. |
 | `-h`, `--help` | Help. |
@@ -555,6 +594,8 @@ scoopx cache --json | ConvertFrom-Json | Select-Object package, version, size
 # Cache maintenance
 scoopx cache
 scoopx cache verify --fix
+scoopx cache clean --dry-run
+scoopx cache clean
 scoopx cache purge 7zip
 
 # Upgrade cached packages (all, or the ones named)
@@ -563,6 +604,7 @@ scoopx upgrade
 scoopx upgrade 7zip aria2
 scoopx upgrade --jobs 8          # 8 updates at once
 scoopx upgrade --jobs 1          # per-package isolation, one at a time
+scoopx upgrade --clean          # also drop the version each upgrade replaced
 ```
 
 ### 3.6 Exit codes

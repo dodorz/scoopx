@@ -30,7 +30,7 @@ $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 # says otherwise. It is read by the helpers below at call time, so the option
 # parser can still reassign it before anything touches the cache.
 $SCOOPX_DATA = if ($env:SCOOPX_DATA) { $env:SCOOPX_DATA } else { Join-Path $env:LOCALAPPDATA 'scoopx' }
-$VERSION = '1.13.0'
+$VERSION = '1.14.0'
 $script:SCOOPX_LOCK_DEPTH = 0
 $script:SCOOPX_LOCK_HELD = 0
 
@@ -145,7 +145,7 @@ function Show-Help {
                 Write-Host "(the .lnk extension is optional), e.g. 'scoopx --from 7zip 7zfm'."
             }
             'upgrade' {
-                Write-Host "Usage: scoopx upgrade [package...] [--jobs N] [--dry-run]"
+                Write-Host "Usage: scoopx upgrade [package...] [--jobs N] [--dry-run] [--clean]"
                 Write-Host ""
                 Write-Host "Moves cached packages to the version their bucket manifest now"
                 Write-Host "names, by running Scoop's own 'scoop update <package>' inside the"
@@ -177,6 +177,10 @@ function Show-Help {
                 Write-Host "  --jobs N, -j N  How many `scoop update` runs at once (default 4)."
                 Write-Host "                  0 = one per CPU (capped at 8); 1 = one at a time, each"
                 Write-Host "                  with its own Start Menu redirect and rollback"
+                Write-Host "  --clean     Also delete the version each successful upgrade superseded."
+                Write-Host "              Without it the old version stays in its root (Scoop leaves"
+                Write-Host "              that removal to 'scoop cleanup'), so the cache keeps growing;"
+                Write-Host "              'scoopx cache clean' removes it afterwards."
                 Write-Host "  --dry-run   Show the plan, change nothing"
                 Write-Host "  --silent    Suppress progress output"
                 Write-Host "  --verbose   Show the decisions (manifest version, pinned, ...)"
@@ -254,12 +258,13 @@ function Show-Help {
                 Write-Host "Every fix is appended to %LOCALAPPDATA%\scoopx\links-fix.tsv."
             }
             'cache' {
-                Write-Host "Usage: scoopx cache [list|export|find|purge|verify] [package]"
+                Write-Host "Usage: scoopx cache [list|clean|export|find|purge|verify] [package]"
                 Write-Host ""
                 Write-Host "Inspect and maintain the throwaway roots under"
                 Write-Host "%LOCALAPPDATA%\scoopx\cache. Run scoopx help cache export,"
                 Write-Host "scoopx help cache find, scoopx help cache list, scoopx help cache"
-                Write-Host "purge or scoopx help cache verify for the details of one action."
+                Write-Host "clean, scoopx help cache purge or scoopx help cache verify for the"
+                Write-Host "details of one action."
                 Write-Host ""
                 Write-Host "Everything here acts on the cache store (the roots and index.json),"
                 Write-Host "not on a package's lifecycle: a package name is only a filter, which"
@@ -271,16 +276,44 @@ function Show-Help {
                 Write-Host "  list [pkg]  List cached packages (default), optionally filtered"
                 Write-Host "  export      JSON inventory of what the cache can run (paths, args, env)"
                 Write-Host "  find <name> Which cached package provides this bin/shim/shortcut"
+                Write-Host "  clean       Remove the versions an upgrade superseded (scoop cleanup)"
                 Write-Host "  purge       Remove all cached packages"
                 Write-Host "  purge <pkg> Remove a specific package from cache"
                 Write-Host "  verify      Diff the cache roots on disk against index.json"
                 Write-Host ""
                 Write-Host "Options:"
                 Write-Host "  --fix       With verify: remove broken roots, re-index usable ones"
+                Write-Host "  --dry-run   With clean: show what would be removed, delete nothing"
                 Write-Host "  --json      Machine-readable output (list, find, export)"
                 Write-Host "  --compress  Single-line JSON (export)"
                 Write-Host "  --no-size   Skip the recursive size walk (list)"
                 Write-Host "  --size      Include per-root size (export; off by default)"
+            }
+            'clean' {
+                Write-Host "Usage: scoopx cache clean [package...] [--dry-run]"
+                Write-Host ""
+                Write-Host "Removes the version directories a previous upgrade superseded - what"
+                Write-Host "'scoop cleanup' does for your real Scoop. The cache root stays; the"
+                Write-Host "package inside it keeps only its current version. Without a package"
+                Write-Host "every root is considered, and a package name only filters."
+                Write-Host ""
+                Write-Host "Why this exists: 'scoop update' keeps the version it replaces and"
+                Write-Host "leaves the removal to 'scoop cleanup', which scoopx never ran - so"
+                Write-Host "every upgraded package kept paying for its previous version."
+                Write-Host ""
+                Write-Host "Both Scoop layouts are understood: `current` as a junction to the"
+                Write-Host "version directory, and the reverse-junction layout these roots use"
+                Write-Host "(the version name links to `current`). Only directories are"
+                Write-Host "removed; links are unlinked, and no junction is ever followed."
+                Write-Host ""
+                Write-Host "The download cache is never touched: `scoop cleanup -k` would delete"
+                Write-Host "from the real Scoop's cache, which scoopx leaves alone by design."
+                Write-Host ""
+                Write-Host "Options:"
+                Write-Host "  --dry-run   List what would be removed and how much it frees"
+                Write-Host ""
+                Write-Host "Exit codes: 0 = cleaned (or nothing to clean), 1 = nothing matched"
+                Write-Host "the given package name."
             }
             'export' {
                 Write-Host "Usage: scoopx cache export [filter] [--json] [--size] [--compress]"
@@ -494,15 +527,18 @@ function Show-Help {
     Write-Host "  cache purge <pkg>             Remove specific package from cache (index or disk)"
     Write-Host "  cache verify [--fix]          Diff the roots on disk against index.json;"
     Write-Host "                                --fix removes broken roots and re-indexes usable ones"
+    Write-Host "  cache clean [pkg...]          Remove the versions an upgrade superseded"
+    Write-Host "                                (--dry-run shows what would go)"
     Write-Host "  upgrade [pkg...]              Upgrade cached packages in place (all when omitted)"
     Write-Host "                                --jobs N sets how many run at once (default 4)"
+    Write-Host "                                --clean also removes the superseded versions"
     Write-Host "  help [command]                Help for a command, or for one cache action"
     Write-Host "                                (e.g. 'scoopx help cache verify')"
     Write-Host ""
     Write-Host "Commands are grouped by what they act on, not by whether they write:"
     Write-Host "  a package / one run   install (default), upgrade, shortcut, binpath,"
     Write-Host "                        listbin, hasbin"
-    Write-Host "  the cache store       cache list|export|find|purge|verify (a package"
+    Write-Host "  the cache store       cache list|clean|export|find|purge|verify (a package"
     Write-Host "                        name there is only a filter)"
     Write-Host "  the shell's menus     links, repair"
     Write-Host "  metadata              help, --version"
@@ -4576,8 +4612,24 @@ function Verify-Cache {
     }
 
     $removable = @($broken) + @($dupes)
+
+    # A healthy root can still be wasting space: `upgrade` keeps the version it
+    # replaced until something removes it, and nothing does unless `cache clean`
+    # is run. Report it here so the pile-up shows up in a health check instead of
+    # being discovered by hand.
+    $staleVersions = 0
+    $staleBytes = 0
+    foreach ($rec in $healthy) {
+        $state = Get-SupersededVersionDirs -PkgDir (Join-Path (Join-Path $rec.Path 'apps') $rec.Package)
+        $staleVersions += $state.Superseded.Count
+        $staleBytes += $state.Bytes
+    }
+
     Write-Host ""
     Write-Host ("Result: {0} checked, {1} broken, {2} to adopt, {3} duplicate" -f $total, $broken.Count, $adopt.Count, $dupes.Count)
+    if ($staleVersions -gt 0) {
+        Write-Host ("Note: {0} superseded version director{1} inside healthy roots, {2} MB reclaimable - run 'scoopx cache clean'." -f $staleVersions, $(if ($staleVersions -eq 1) { 'y' } else { 'ies' }), ([math]::Round($staleBytes/1MB, 1)))
+    }
 
     if (-not $Fix) {
         if ($removable.Count -gt 0 -or $adopt.Count -gt 0) {
@@ -4655,8 +4707,139 @@ function Invoke-Cache {
     }
 
     Write-Host "Unknown subcommand: $Subcommand"
-    Write-Host "Usage: scoopx cache [list|export|find|purge|verify] [package]"
+    Write-Host "Usage: scoopx cache [list|clean|export|find|purge|verify] [package]"
     exit 1
+}
+
+function Get-SupersededVersionDirs {
+    # Version directories inside apps\<pkg>\ that the current install no longer
+    # needs. Scoop keeps the version it replaced after `scoop update`, and only
+    # `scoop cleanup` removes it; scoopx runs the update but never the cleanup,
+    # so every upgrade leaves the old version behind.
+    #
+    # Covers both layouts Scoop produces:
+    #   normal  : `current` is a junction -> <version dir>
+    #   reverse : <version dir> is a link -> `current`   (what these roots use)
+    # Returns Current = the version name that must be kept, Superseded = the
+    # directories that can go, Bytes = their size.
+    param([string]$PkgDir)
+
+    $result = [PSCustomObject]@{ Current = $null; Superseded = @(); Bytes = 0 }
+    if (-not $PkgDir -or -not (Test-Path -LiteralPath $PkgDir)) { return $result }
+
+    $currentDir = Join-Path $PkgDir 'current'
+    $vers = @(Get-ChildItem -LiteralPath $PkgDir -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'current' })
+    if ($vers.Count -eq 0) { return $result }
+
+    $curName = $null
+    if (Test-Path -LiteralPath $currentDir) {
+        $curItem = Get-Item -LiteralPath $currentDir -Force -ErrorAction SilentlyContinue
+        if ($curItem -and ($curItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $target = @($curItem.Target)[0]
+            if ($target) { $curName = Split-Path -Leaf $target }
+        } else {
+            # Reverse mode: the current version is the link that points at 'current'.
+            foreach ($v in $vers) {
+                $vi = Get-Item -LiteralPath $v.FullName -Force -ErrorAction SilentlyContinue
+                if (-not ($vi -and ($vi.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
+                $vt = @($vi.Target)[0]
+                if ($vt -and ((Split-Path -Leaf $vt) -eq 'current')) { $curName = $v.Name; break }
+            }
+        }
+    }
+    if (-not $curName) {
+        # No current link to follow: treat the newest version as current, the same
+        # fallback Scoop uses.
+        $curName = @($vers | Sort-Object Name -Descending)[0].Name
+    }
+
+    $result.Current = $curName
+    $result.Superseded = @($vers | Where-Object { $_.Name -ne $curName })
+    foreach ($d in $result.Superseded) { $result.Bytes += (Get-CacheDirSize -Path $d.FullName) }
+    return $result
+}
+
+function Invoke-CacheClean {
+    # `scoopx cache clean [pkg...] [--dry-run]`: delete the version directories
+    # a previous upgrade left behind, inside the roots - not the roots
+    # themselves, which is `cache purge`.
+    #
+    # Native rather than delegating to `scoop cleanup`: one Scoop process per
+    # package is not worth it, and `scoop cleanup -k` deletes from the download
+    # cache, which belongs to the real Scoop and is deliberately never touched.
+    # Remove-CacheRoot is reused so a junction inside a version directory is
+    # unlinked, never followed.
+    param([string[]]$Packages, [bool]$DryRun)
+
+    $names = @($Packages | Where-Object { $_ -and ($_ -notlike '-*') })
+    $entries = @(Get-CacheEntries)
+    if ($entries.Count -eq 0) { Write-Host "No cache found."; return 0 }
+
+    $rows = @()
+    $totalBytes = 0
+    foreach ($en in $entries) {
+        if (-not $en.Package) { continue }
+        if ($names.Count -gt 0 -and
+            -not @($names | Where-Object { ($_ -ieq $en.Package) -or ($_ -ieq $en.Key) }).Count) { continue }
+        $pkgDir = Join-Path (Join-Path $en.Path 'apps') $en.Package
+        $state = Get-SupersededVersionDirs -PkgDir $pkgDir
+        if ($state.Superseded.Count -eq 0) { continue }
+        $totalBytes += $state.Bytes
+        $rows += [PSCustomObject]@{
+            Package = $en.Package
+            Current = $state.Current
+            Dirs    = $state.Superseded
+            Bytes   = $state.Bytes
+        }
+    }
+
+    if ($rows.Count -eq 0) {
+        if ($names.Count -gt 0) {
+            foreach ($n in $names) {
+                if (-not @($entries | Where-Object { $_.Package -and ($_.Package -ieq $n) }).Count) {
+                    Write-Host "  $n : not in the scoopx cache" -ForegroundColor Red
+                } else { Write-Host "  $n : nothing to clean (only its current version is present)" }
+            }
+            return 1
+        }
+        Write-Host "Nothing to clean: every cached package keeps only its current version."
+        return 0
+    }
+
+    $removed = 0
+    $freedBytes = 0
+    $planned = 0
+    foreach ($r in $rows) {
+        $wouldGo = @($r.Dirs | ForEach-Object { $_.Name })
+        if ($DryRun) {
+            $planned += $wouldGo.Count
+            Write-Host ("  {0,-16} keeps {1,-16} would remove [{2}]  {3} MB" -f $r.Package, $r.Current, ($wouldGo -join ', '), ([math]::Round($r.Bytes/1MB, 1)))
+            continue
+        }
+        $gone = @()
+        foreach ($d in $r.Dirs) {
+            $size = Get-CacheDirSize -Path $d.FullName
+            Remove-CacheRoot -Path $d.FullName
+            if (Test-Path -LiteralPath $d.FullName) {
+                if ($VERBOSE) { Write-Host "  could not remove $($d.FullName)" -ForegroundColor Yellow }
+                continue
+            }
+            $gone += $d.Name
+            $removed++
+            $freedBytes += $size
+        }
+        Write-Host ("  {0,-16} kept {1,-16} removed [{2}]" -f $r.Package, $r.Current, ($gone -join ', '))
+    }
+
+    if ($DryRun) {
+        $mb = [math]::Round($totalBytes/1MB, 1)
+        Write-Host "`nDry run: $planned version director$(if ($planned -eq 1) { 'y' } else { 'ies' }) would be removed, $mb MB freed. Re-run without --dry-run to apply."
+    } else {
+        $mb = [math]::Round($freedBytes/1MB, 1)
+        Write-Host "`nClean: $removed version director$(if ($removed -eq 1) { 'y' } else { 'ies' }) removed, $mb MB freed."
+    }
+    return 0
 }
 
 function Invoke-CachePurge {
@@ -5138,8 +5321,10 @@ function Invoke-Upgrade {
     # upgraded, because `pkg@1.2` / `pkg@latest` were asked for a version.
     # -Jobs > 1 runs that many `scoop update` processes at once; -Jobs 1 keeps
     # the per-package isolation (own Start Menu redirect and rollback).
+    # -Clean deletes the versions the update superseded (what `scoop cleanup`
+    # does for the real installation); without it those directories stay behind.
     # Returns the process exit code (0 = nothing failed).
-    param([string[]]$Packages, [bool]$DryRun, [int]$Jobs = 4)
+    param([string[]]$Packages, [bool]$DryRun, [int]$Jobs = 4, [bool]$Clean)
 
     $scoopReal = Get-RealScoopRoot
     if (-not $scoopReal) {
@@ -5293,6 +5478,13 @@ function Invoke-Upgrade {
                 $failed += $batch.Failed
             }
         }
+
+        # `--clean`: the versions these updates superseded are dead weight the
+        # moment the new one is in place, and scoopx has no rollback to the old
+        # one (`scoopx pkg@1.2` re-caches a pinned root instead), so the removal
+        # Scoop would do with `scoop cleanup` is done here, still under the lock.
+        # Never during --dry-run: $upgraded counts the plan there, not successes.
+        if ($Clean -and -not $DryRun -and $upgraded -gt 0) { $null = Invoke-CacheClean -Packages @() -DryRun $false }
     } finally {
         Exit-ScoopxLock
         if ($configHome) { Remove-Item -LiteralPath $configHome -Recurse -Force -ErrorAction SilentlyContinue }
@@ -5304,6 +5496,9 @@ function Invoke-Upgrade {
         return $(if ($failed -gt 0) { 1 } else { 0 })
     }
     Write-Host ("Upgrade: {0} upgraded, {1} already current, {2} skipped, {3} failed" -f $upgraded, $current, $skipped, $failed)
+    if (-not $Clean -and $upgraded -gt 0) {
+        Write-Host "The previous version of each upgraded package is still in its root; 'scoopx cache clean' removes it (or pass --clean next time)."
+    }
     return $(if ($failed -gt 0) { 1 } else { 0 })
 }
 
@@ -5330,6 +5525,8 @@ $SYSTEM_LINKS = $false; $DRY_RUN = $false
 # --jobs: how many `scoop update` processes `upgrade` may run at once.
 # 0 = one per CPU (capped), 1 = strictly one at a time.
 $UPGRADE_JOBS = 4
+# --clean: also delete the version a successful `upgrade` superseded.
+$UPGRADE_CLEAN = $false
 $SUBCOMMAND = $null; $SUBCOMMAND_ARG = $null; $SUBCOMMAND_ARG2 = $null
 # --cached-only: answer from the cache or fail; never install, never download.
 # --no-size / --size: measuring a root is a recursive walk, opt-in for export.
@@ -5361,11 +5558,11 @@ while ($i -lt $allArgs.Count) {
             if ($SUBCOMMAND_ARG -eq 'info') {
                 # `cache info` was a second renderer of the same listing.
                 $SUBCOMMAND_ARG = 'list'
-            } elseif ($SUBCOMMAND_ARG -notin @('list', 'export', 'find', 'purge', 'verify')) {
+            } elseif ($SUBCOMMAND_ARG -notin @('list', 'clean', 'export', 'find', 'purge', 'verify')) {
                 # No `cache <pkg>` shorthand: it used to mean `purge`, so
                 # `scoopx cache 7zip` silently deleted the cache root.
                 Write-Host "ERROR: unknown cache subcommand '$SUBCOMMAND_ARG'."
-                Write-Host "Usage: scoopx cache [list|export|find|purge|verify] [package]"
+                Write-Host "Usage: scoopx cache [list|clean|export|find|purge|verify] [package]"
                 exit 1
             } elseif ($i -lt $allArgs.Count -and $allArgs[$i] -notlike '-*') {
                 $SUBCOMMAND_ARG2 = $allArgs[$i]; $i++
@@ -5450,6 +5647,7 @@ while ($i -lt $allArgs.Count) {
     if ($arg -eq '--size') { $SIZE_REQUESTED = $true; $i++; continue }
     if ($arg -eq '--system') { $SYSTEM_LINKS = $true; $i++; continue }
     if ($arg -eq '--dry-run') { $DRY_RUN = $true; $i++; continue }
+    if ($arg -eq '--clean') { $UPGRADE_CLEAN = $true; $i++; continue }
     if ($arg -eq '--help' -or $arg -eq '-h') {
         # `scoopx <subcommand> --help` documents that subcommand. Anywhere else
         # the flag belongs to the thing being run - `scoopx jq --help` must reach
@@ -5459,7 +5657,7 @@ while ($i -lt $allArgs.Count) {
             $topic = $SUBCOMMAND
             # `cache list|purge|verify --help` documents that action, not the
             # whole cache namespace.
-            if ($SUBCOMMAND -eq 'cache' -and ($SUBCOMMAND_ARG -in @('list', 'export', 'find', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG }
+            if ($SUBCOMMAND -eq 'cache' -and ($SUBCOMMAND_ARG -in @('list', 'clean', 'export', 'find', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG }
             Show-Help -Command $topic
             exit 0
         }
@@ -5501,7 +5699,7 @@ while ($i -lt $allArgs.Count) {
 # `scoopx cache --json export`: the action can arrive after the options, so it
 # was collected as the "binary" instead of as the cache action.
 if ($SUBCOMMAND -eq 'cache' -and -not $SUBCOMMAND_ARG -and $BIN -and
-    ($BIN -in @('list', 'export', 'find', 'purge', 'verify'))) {
+    ($BIN -in @('list', 'clean', 'export', 'find', 'purge', 'verify'))) {
     $SUBCOMMAND_ARG = $BIN; $BIN = $null; $BIN_ARGS = @()
 }
 
@@ -5520,6 +5718,20 @@ if (-not $SUBCOMMAND -and -not $BIN -and -not $script:SCOOP_FROM) { Show-Help; e
 switch ($SUBCOMMAND) {
     'cache'    {
         if ($SUBCOMMAND_ARG -eq 'verify') { Verify-Cache -Fix $CACHE_FIX }
+        elseif ($SUBCOMMAND_ARG -eq 'clean') {
+            # Deleting superseded version directories is a write inside roots
+            # another run may be upgrading, so it takes the same lock as purge.
+            # Unlike the other actions a package name here is not just a filter
+            # the caller can repeat: every positional is a package.
+            $targets = @()
+            if ($SUBCOMMAND_ARG2) { $targets += $SUBCOMMAND_ARG2 }
+            if ($BIN) { $targets += $BIN }
+            if ($BIN_ARGS) { $targets += @($BIN_ARGS) }
+            $null = Enter-ScoopxLock
+            try { $code = Invoke-CacheClean -Packages $targets -DryRun $DRY_RUN }
+            finally { Exit-ScoopxLock }
+            exit $(if ($null -ne $code) { [int]$code } else { 0 })
+        }
         else {
             # cache list --json 7zip: the options are consumed anywhere in the
             # line, so the filter can arrive after them in $BIN.
@@ -5534,7 +5746,7 @@ switch ($SUBCOMMAND) {
         # `help cache` documents the namespace.
         $topic = $SUBCOMMAND_ARG
         if (-not $topic -and $BIN) { $topic = $BIN }
-        if ($topic -eq 'cache' -and $SUBCOMMAND_ARG2 -and ($SUBCOMMAND_ARG2 -in @('list', 'export', 'find', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG2 }
+        if ($topic -eq 'cache' -and $SUBCOMMAND_ARG2 -and ($SUBCOMMAND_ARG2 -in @('list', 'clean', 'export', 'find', 'purge', 'verify'))) { $topic = $SUBCOMMAND_ARG2 }
         Show-Help -Command $topic; exit 0
     }
     'shortcut' { Invoke-Shortcut; exit $LASTEXITCODE }
@@ -5549,7 +5761,7 @@ switch ($SUBCOMMAND) {
         $targets = @()
         if ($BIN) { $targets += $BIN }
         if ($BIN_ARGS) { $targets += @($BIN_ARGS) }
-        $code = Invoke-Upgrade -Packages $targets -DryRun $DRY_RUN -Jobs $UPGRADE_JOBS
+        $code = Invoke-Upgrade -Packages $targets -DryRun $DRY_RUN -Jobs $UPGRADE_JOBS -Clean $UPGRADE_CLEAN
         exit $(if ($null -ne $code) { [int]$code } else { 0 })
     }
     'hasbin'   { Invoke-HasBin; exit $LASTEXITCODE }

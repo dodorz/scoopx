@@ -19,8 +19,8 @@ scoopx mdcat@2.7.0 README.md
 - **Single-bin packages just run** — `scoopx aria2` runs `aria2c` without asking; only ambiguous packages show a picker.
 - **GUI programs don't hold the console** — the target's PE subsystem decides: a GUI program is started detached, so the console closes with `scoopx` instead of staying for its whole lifetime, while a console program is run and waited for. `--async` / `--wait` override that.
 - **Inspection helpers** — `shortcut`, `binpath`, `listbin` and `hasbin` let you discover binaries and use them from scripts.
-- **Cache maintenance** — `cache [list]`, `cache purge`, `cache verify [--fix]`.
-- **In-place upgrades** — `upgrade [pkg...]` moves cached packages to the version their bucket manifest now names, using Scoop's own `scoop update` inside the cache root. No package means every cached package. Upgrades run in parallel (`--jobs N`, default 4) and `--dry-run` shows the plan first.
+- **Cache maintenance** — `cache [list]`, `cache clean`, `cache purge`, `cache verify [--fix]`.
+- **In-place upgrades** — `upgrade [pkg...]` moves cached packages to the version their bucket manifest now names, using Scoop's own `scoop update` inside the cache root. No package means every cached package. Upgrades run in parallel (`--jobs N`, default 4) and `--dry-run` shows the plan first; `--clean` also deletes the version it superseded.
 - **Safe under failures and concurrency** — a failed install is rolled back (shortcuts, env vars, `PATH` and a cache root it created), and the writes that touch shared state serialise on one lock.
 - **Single file** — one `.bat` with embedded PowerShell (plus an optional `scoopx.vbs` for launches without a console window), no dependencies, no install step.
 
@@ -101,10 +101,11 @@ wscript.exe scoopx.vbs <bin> [args...]
 | `cache [list] [pkg] [--json] [--no-size]` | List cached applications and disk usage (the default view); `--json` for scripts. |
 | `cache export [pkg] [--size] [--compress]` | JSON inventory of everything the cache can run: every bin, shortcut and shim with its absolute path, args, and the `env_add_path` / `env_set` the package expects. Read-only, offline, no lock. |
 | `cache find <name> [--json]` | Reverse lookup: which cached package provides this bin/shim/shortcut. |
+| `cache clean [pkg] [--dry-run]` | Remove the versions `upgrade` superseded inside a root (the `scoop cleanup` of the cache). The root stays; only non-current version directories go. |
 | `cache purge` | Remove the whole cache. |
 | `cache purge <pkg>` | Remove one package from the cache (matched in the index or on disk). |
 | `cache verify [--fix]` | Check cache integrity; `--fix` removes broken roots and re-indexes usable ones. |
-| `upgrade [pkg...] [--jobs N] [--dry-run]` | Move cached packages to the latest manifest version with Scoop's own `scoop update`, inside the cache root. Without a package every cached package is checked; pinned roots (`pkg@1.2`) are left alone. Up to `--jobs` runs at once (default 4, `0` = one per CPU, `1` = one at a time). |
+| `upgrade [pkg...] [--jobs N] [--dry-run] [--clean]` | Move cached packages to the latest manifest version with Scoop's own `scoop update`, inside the cache root. Without a package every cached package is checked; pinned roots (`pkg@1.2`) are left alone. Up to `--jobs` runs at once (default 4, `0` = one per CPU, `1` = one at a time). `--clean` deletes the version each successful upgrade replaced. |
 | `help [command] [action]` | Help for one command, or for one cache action (`help cache verify`). `scoopx <command> --help` does the same. |
 
 The split is by **what a command acts on**: package/run commands (`install`,
@@ -303,9 +304,11 @@ scoopx cache purge
 - **The cache root on disk is the source of truth; `index.json` is derived metadata.** A root is a cache hit only when `apps\<pkg>` really holds files — an empty `current` left by a failed install is residue, so the next run reinstalls instead of failing with `Not found: <exe>`.
 - `cache list` (or bare `cache`) prints package, version, arch, size, status, install date and cache key; `--json` returns the same data as JSON. Statuses: `cached`, `unindexed` (usable root missing from the index), `incomplete` (residue), `missing` (index entry without a directory).
 - `cache verify` walks the disk, not just the index, and compares the two: it reports `OK` / `ADOPT` (the index disagrees with the disk — root unindexed, or a different `package`/`version`/`arch`) / `FAIL` (root gone, package incomplete, broken junction, dangling reused dependency) / `DUPE` (two roots for the same package+version). `--fix` removes `FAIL`+`DUPE` roots and rewrites `index.json` from the disk for every `ADOPT` root. Root deletion unlinks the junctions into the real Scoop first, so `persist`, the download cache and reused dependency copies are never deleted through them.
+- `cache clean [pkg] [--dry-run]` deletes the version directories a previous `upgrade` superseded — the cache-side equivalent of `scoop cleanup`. It only walks `apps\<pkg>\`: the root and its `current` stay, and only non-current version directories are removed (junctions unlinked, never followed). Without a package every root is considered; a package name only filters. The real Scoop download cache is never touched, which is why `scoop cleanup -k` semantics are deliberately not reused. `--dry-run` lists what would go and how much it frees.
+- `cache verify` also reports superseded versions in healthy roots (`Note: N superseded version directories … run 'scoopx cache clean'`), because a root can be perfectly healthy and still waste gigabytes.
 - `cache purge <pkg>` matches the index and the roots on disk (case-insensitive), so residue from a failed install — which the index never recorded — can be removed too.
 - A failed or interrupted install is rolled back: Start Menu/Desktop shortcuts are removed (overwritten ones restored), `HKCU\Environment` and machine `PATH` are reverted, temp files deleted, and the cache root is deleted **if this run created it** (`--keep` skips that so you can inspect the failure). The rollback runs from a `finally`, so it also covers exceptions thrown mid-install.
-- Installs, `cache purge`, `cache verify --fix` and `links fix` take a global lock (`Local\scoopx-<slug>`), because they all rewrite the same Start Menu folders, `HKCU\Environment` and `index.json`. Read-only commands (`cache list`, `binpath`, `hasbin`) never lock.
+- Installs, `cache clean`, `cache purge`, `cache verify --fix` and `links fix` take a global lock (`Local\scoopx-<slug>`), because they all rewrite the same Start Menu folders, `HKCU\Environment` and `index.json`. Read-only commands (`cache list`, `binpath`, `hasbin`) never lock.
 - `links` audits the shortcuts scoopx owns under `%LOCALAPPDATA%\scoopx\shortcuts`: targets that no longer exist (`dead`), targets that work but sit in another package's cache root (`drift`), and links still visible in the real Start Menu/Desktop (`stray`, needs `--system`). `links fix` rewrites the target to the package's own cache root, relocates dead targets when the same file exists elsewhere, and moves stray links into the store. Every change is appended to `%LOCALAPPDATA%\scoopx\links-fix.tsv`.
 
 See [docs/scoopx.md](docs/scoopx.md) for the full design write-up.
