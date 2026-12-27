@@ -468,7 +468,7 @@ being discovered by accident.
 | `scoopx --from <pkg> <bin> [args...]` | Install `<pkg>` temporarily and run `<bin>`. |
 | `scoopx --from <pkg> <shortcut>[.lnk]` | Install `<pkg>` temporarily and run that manifest shortcut. |
 | `scoopx --shortcut <name>` | Force shortcut resolution (instead of a bin) for the `--from` name. |
-| `scoopx shortcut <pkg> [sc[.lnk]]` | List the manifest's shortcuts and run the chosen one, or run the named one directly. |
+| `scoopx shortcut <pkg> [sc[.lnk]] [args...]` | List the manifest's shortcuts and run the chosen one, or run the named one directly; everything after the shortcut name is passed to the program. |
 | `scoopx binpath <pkg> [bin] [--json]` | Print the absolute path of a bin (installs into the cache, executes nothing). |
 | `scoopx links [check\|fix] [--dry-run] [--json] [--system]` | Audit the `.lnk` files scoopx owns; `fix` rewrites dead/drifting targets and moves stray links out of the real menus. |
 | `scoopx repair [--json]` | Put back the real `Start Menu\Programs\Scoop Apps` folder when a run was killed while it was redirected. Installs do this automatically; this is the manual entry point. |
@@ -561,6 +561,19 @@ case-insensitive substring of either. A trailing `.lnk` is ignored, so
 `--from 7zip '7-Zip File Manager.lnk'` and `--from 7zip '7-Zip File Manager'`
 are equivalent. Bins win when a name matches a bin exactly.
 
+Arguments after the name reach the program, the same way a bin's do:
+
+```powershell
+scoopx shortcut mpv mpv movie.mkv     # the shortcut entry (mpv.exe), with a file
+scoopx --from mpv mpv movie.mkv       # same
+```
+
+A manifest shortcut is resolved to the `.exe` it names and started directly -
+scoopx never launches a stored `.lnk` - so what happens to arguments is
+scoopx's own decision, not the shell's. (A shortcut *file* does accept them too:
+`start foo.lnk movie.mkv` appends the tail to the link's command line. That
+behaviour is not relied on here; see 3.7 for what scoopx does instead.)
+
 ### 3.5 Examples
 
 ```powershell
@@ -575,6 +588,7 @@ scoopx --from gh@2.7.0 gh auth status
 # GUI entry points
 scoopx shortcut 7zip
 scoopx shortcut 7zip '7-Zip File Manager.lnk'
+scoopx shortcut mpv mpv movie.mkv      # shortcut + arguments for the program
 scoopx --from 7zip '7-Zip File Manager'     # same shortcut, no picker
 scoopx listbin 7zip
 

@@ -30,7 +30,7 @@ $SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
 # says otherwise. It is read by the helpers below at call time, so the option
 # parser can still reassign it before anything touches the cache.
 $SCOOPX_DATA = if ($env:SCOOPX_DATA) { $env:SCOOPX_DATA } else { Join-Path $env:LOCALAPPDATA 'scoopx' }
-$VERSION = '1.15.0'
+$VERSION = '1.15.1'
 $script:SCOOPX_LOCK_DEPTH = 0
 $script:SCOOPX_LOCK_HELD = 0
 
@@ -1647,7 +1647,12 @@ function Invoke-PackageItem {
                 Write-Host ("  Tried: " + ($tried -join ' ; ')) -ForegroundColor Red
                 exit 1
             }
-            Invoke-PackageBinary -Path $src
+            # A manifest shortcut is resolved to its exe here - scoopx never
+            # launches a stored .lnk - so everything after the shortcut name
+            # travels the same way a bin's arguments do. Without this the file
+            # a GUI package was asked to open (`scoopx shortcut mpv mpv film.mkv`)
+            # never reached the program and the player opened empty.
+            Invoke-PackageBinary -Path $src -Arguments @($entry.Args + $extra)
         }
     }
 }
@@ -3288,7 +3293,7 @@ function Invoke-Shortcut {
     }
 
     if ($items.Count -eq 1) {
-        Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $items[0]
+        Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $items[0] -ExtraArgs $BIN_ARGS
         exit $LASTEXITCODE
     }
 
@@ -3308,7 +3313,7 @@ function Invoke-Shortcut {
     }
     if (-not $selected) { Write-Host "Invalid selection."; exit 1 }
 
-    Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected
+    Invoke-PackageItem -CacheDir $cacheDir -AppDir $appDir -Item $selected -ExtraArgs $BIN_ARGS
     exit $LASTEXITCODE
 }
 

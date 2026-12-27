@@ -92,7 +92,7 @@ wscript.exe scoopx.vbs <bin> [args...]
 | `--from <pkg> <bin> [args...]` | Install `<pkg>` temporarily and run `<bin>` from it. |
 | `--from <pkg> <shortcut>[.lnk]` | Run a manifest shortcut instead of a bin; the `.lnk` extension is optional. |
 | `--shortcut <name>` | Force shortcut resolution for a `--from` name that could be either. |
-| `shortcut <pkg> [sc[.lnk]]` | List the shortcuts a package would install, and choose one to run — or run the named one directly. |
+| `shortcut <pkg> [sc[.lnk]] [args...]` | List the shortcuts a package would install, and choose one to run — or run the named one directly. Everything after the shortcut name reaches the program, so `scoopx shortcut mpv mpv movie.mkv` opens the file in the GUI entry point. |
 | `binpath <pkg> [bin] [--json]` | Print the absolute path of a bin inside the package (installs into the cache, runs nothing). |
 | `links [check\|fix] [--dry-run] [--json] [--system]` | Audit the shortcuts scoopx owns: dead targets, targets pointing into another package's cache root, and links left in the real Start Menu/Desktop. `fix` rewrites/relocates them. |
 | `repair [--json]` | Put back the real `Start Menu\Programs\Scoop Apps` folder after a run was killed while it was redirected. Every install repairs this before it starts; the command is for when the Start Menu lost its Scoop entries and no install has run since. |
